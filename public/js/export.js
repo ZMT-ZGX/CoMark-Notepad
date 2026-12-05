@@ -4,7 +4,7 @@
  * Handles Markdown file download and beforeunload flush.
  */
 
-import { state, $, getPadToken, padAuthHeaders, showToast } from './core.js';
+import { state, $, getPadToken, padAuthHeaders, showToast, findPad } from './core.js';
 
 const textarea = () => $('#text-input');
 
@@ -19,7 +19,9 @@ export function exportMarkdown() {
   const a = document.createElement('a');
   const url = URL.createObjectURL(blob);
   a.href = url;
-  a.download = `pad-${state.currentPadId}.md`;
+  const title = findPad(state.currentPadId)?.title;
+  const filename = title?.replace(/[<>:"/\\|?*]/g, '_').replace(/[. ]+$/, '');
+  a.download = `${filename || `pad-${state.currentPadId}`}.md`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
   showToast('已导出', 'success');

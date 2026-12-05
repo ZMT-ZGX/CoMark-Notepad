@@ -28,6 +28,15 @@ export interface Pad {
   // same meta row the write already touched — no second lookup on the hot path.
   lastRevisionAt: number | null;
   lastRevisionVersion: number;
+  // Explicit title chosen by the user (PATCH /api/pads/:id). NULL = unnamed,
+  // in which case the effective title is derived from the body's first line
+  // (utils/padTitle). It is CONTENT for visibility purposes: a locked pad's
+  // title is not revealed without a valid unlock token.
+  title: string | null;
+  // Start of the body. Present only on rows from the with-head queries, which
+  // exist so a title can be derived without loading a whole body. `text` stays
+  // empty on those rows.
+  head?: string;
 }
 
 // Full-body snapshot of a pad at a given text_version (revision history).
@@ -332,10 +341,15 @@ export interface DataStore {
   findPadMetaById(id: number): Pad | undefined;
   findAllPads(): Pad[];
   findAllPadMeta(): Pad[];
+  // Same rows plus `head` (the start of each body), for deriving titles.
+  // The head is content: reveal it only under the locked-pad rule.
+  findAllPadMetaWithHead(): Pad[];
   countPads(): number;
   padExists(id: number): boolean;
   createPad(pad: Partial<Pad> & { ownerUserId?: string | null; creatorCode?: string | null }): Pad;
   updatePadText(id: number, text: string): Pad | null;
+  // Set the explicit title; null clears it. Keeps the search index in step.
+  updatePadTitle(id: number, title: string | null): Pad | null;
   updatePadPassword(id: number, hash: string | null): Pad | null;
   removePad(id: number): void;
 
@@ -414,7 +428,7 @@ export interface DataStore {
   flushSync(): void;
 }
 
-/** One full-text search hit: pad id, a leading excerpt, and the pad owner. */
+/** One full-text search hit: pad id, a leading excerpt of the body, and the pad owner. */
 export interface SearchRow {
   id: number;
   content: string;

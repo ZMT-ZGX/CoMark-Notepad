@@ -145,7 +145,7 @@ function renderTrash(items) {
       (t) => `
     <div class="trash-row">
       <div class="trash-info">
-        <span class="trash-id">Pad #${t.id}</span>
+        <span class="trash-id">${escapeHtml(t.title || `Pad #${t.id}`)}</span>
         <span class="revision-meta">${timeAgo(t.deletedAt)}删除 · ${t.charCount} 字 · ${Math.max(1, Math.ceil((t.expiresAt - Date.now()) / 86400000))}天后清除${t.hasPassword ? ' · 🔒' : ''}</span>
       </div>
       <div class="trash-actions">

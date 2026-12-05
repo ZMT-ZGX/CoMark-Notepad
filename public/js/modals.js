@@ -101,16 +101,17 @@ export function initUnlockModal() {
   $('#unlock-cancel').addEventListener('click', hideUnlockModal);
 
   $('#unlock-confirm-btn').addEventListener('click', (e) => withPending(e.currentTarget, async () => {
-    if (!unlockTargetPadId) return;
+    const padId = unlockTargetPadId;
+    if (!padId) return;
     const password = $('#unlock-input').value;
     const error = $('#unlock-error');
     error.hidden = true;
 
     try {
-      const data = await unlockPadApi(unlockTargetPadId, password);
-      if (data.token) setPadToken(unlockTargetPadId, data.token);
+      const data = await unlockPadApi(padId, password);
+      if (data.token) setPadToken(padId, data.token);
       hideUnlockModal();
-      state.currentPadId = unlockTargetPadId;
+      if (state.currentPadId !== padId) return;
       // Re-fetch state with the new unlock token so gated file metadata for
       // this pad becomes visible without a full page reload.
       await refreshPads();

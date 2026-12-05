@@ -1,3 +1,4 @@
+(function () {
 var module = { exports: {} }; var exports = module.exports;
 /**
  * Diff Match and Patch
@@ -2218,3 +2219,4 @@ module.exports['DIFF_DELETE'] = DIFF_DELETE;
 module.exports['DIFF_INSERT'] = DIFF_INSERT;
 module.exports['DIFF_EQUAL'] = DIFF_EQUAL;
 window.diff_match_patch = module.exports;
+})();

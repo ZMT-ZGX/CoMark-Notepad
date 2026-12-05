@@ -41,7 +41,7 @@ function createRouter(fileService: any, padService: any, writeAccessService: any
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Disposition', contentDisposition('attachment', file.originalName));
       res.type(file.mimeType || 'application/octet-stream');
-      res.sendFile(filepath, (err: any) => {
+      res.sendFile(filepath, { dotfiles: 'allow' }, (err: any) => {
         if (err && err.code === 'ENOENT') {
           if (!res.headersSent) res.status(404).json({ error: 'File not found on disk' });
           return;

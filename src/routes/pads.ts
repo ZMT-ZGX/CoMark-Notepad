@@ -14,6 +14,7 @@ const {
   SetPasswordSchema,
   UnlockSchema,
   RevisionRestoreSchema,
+  RenamePadSchema,
 } = require('../validators/pads');
 
 const writeLimiter = rateLimit({
@@ -126,6 +127,24 @@ function createRouter(
           hasPassword: false,
           ownerUserId: pad.ownerUserId,
         });
+      } catch (e) {
+        next(e);
+      }
+    }
+  );
+
+  router.patch(
+    '/:id',
+    writeLimiter,
+    checkOrigin,
+    writeGate,
+    padUnlock,
+    validate(RenamePadSchema),
+    async (req: any, res: any, next: any) => {
+      try {
+        const padId = Number(req.params.id);
+        if (!Number.isInteger(padId) || padId <= 0) throw BadRequestError('Invalid pad ID');
+        res.json(await padService.renamePad(req.userId, isAdmin(req), padId, req.body.title));
       } catch (e) {
         next(e);
       }

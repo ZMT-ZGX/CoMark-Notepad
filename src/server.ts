@@ -140,6 +140,7 @@ async function start() {
     clearInterval(heartbeatTimer);
     clearInterval(fileTtlTimer);
     clearInterval(padService.getCleanupTimer());
+    padService.clearTitleTimers();
     clearInterval(session.getCleanupTimer());
 
     // Persist any FTS refreshes the throttle still held in memory so search
@@ -186,6 +187,7 @@ async function start() {
     clearInterval(heartbeatTimer);
     clearInterval(fileTtlTimer);
     clearInterval(padService.getCleanupTimer());
+    padService.clearTitleTimers();
     clearInterval(session.getCleanupTimer());
   });
 

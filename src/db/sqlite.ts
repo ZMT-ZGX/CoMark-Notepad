@@ -15,7 +15,8 @@ CREATE TABLE IF NOT EXISTS pads (
   password TEXT,
   created_at INTEGER NOT NULL,
   owner_user_id TEXT,
-  creator_code TEXT
+  creator_code TEXT,
+  title TEXT
 );
 
 CREATE TABLE IF NOT EXISTS files (
@@ -233,6 +234,9 @@ function open(): any {
   ensureColumn('pads', 'deleted_at', 'INTEGER');
   ensureColumn('pads', 'last_revision_at', 'INTEGER');
   ensureColumn('pads', 'last_revision_version', 'INTEGER');
+  // Explicit title (batch-2026-12-titles-images-drill.md §2). NULL = unnamed,
+  // in which case the title is derived from the body's first line.
+  ensureColumn('pads', 'title', 'TEXT');
 
   // Import the legacy JSON store BEFORE the derived indexes are rebuilt. Both
   // rebuilds below are boot-time only; running them on the empty pre-migration
@@ -267,9 +271,11 @@ function reconcileSearchIndex(): void {
     db.exec('DELETE FROM pad_search');
     // WHERE deleted_at IS NULL: a soft-deleted pad must NOT re-enter the FTS
     // index on reboot — this is the silent-leak regression point pinned by
-    // tests (revision-history-and-trash.md §5.3).
+    // tests (revision-history-and-trash.md §5.3). The explicit title is
+    // indexed with the body: a rename is only findable while its index row
+    // says so, and this is where a reboot would otherwise drop it.
     db.exec(
-      "INSERT INTO pad_search(id, title, content) SELECT id, '', text FROM pads WHERE deleted_at IS NULL"
+      "INSERT INTO pad_search(id, title, content) SELECT id, COALESCE(title, ''), text FROM pads WHERE deleted_at IS NULL"
     );
   });
   rebuild();

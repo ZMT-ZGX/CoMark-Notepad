@@ -42,11 +42,13 @@ function findAll(): Pad[] {
 // able to answer "what version is this pad on" (e.g. the conditional-update
 // check) without dragging the body out of SQLite. The revision-throttle
 // columns ride along so versionService.maybeSnapshot() can decide from the
-// same meta row the write already produced. `deleted_at IS NULL` filters the
-// trash out of every user-facing read path (M1: soft-deleted pads are 404 /
-// invisible everywhere; zero-visibility is the leak-prevention contract).
+// same meta row the write already produced. `title` is the pad's explicit
+// title (NULL = unnamed, the body decides — see utils/padTitle). `deleted_at
+// IS NULL` filters the trash out of every user-facing read path (M1:
+// soft-deleted pads are 404 / invisible everywhere; zero-visibility is the
+// leak-prevention contract).
 const META_COLUMNS =
-  'id, password, created_at, owner_user_id, creator_code, text_version, deleted_at, last_revision_at, last_revision_version';
+  'id, password, created_at, owner_user_id, creator_code, text_version, deleted_at, last_revision_at, last_revision_version, title';
 
 function findByIdMeta(id: number): Pad | undefined {
   const row = sqlite
@@ -58,6 +60,19 @@ function findByIdMeta(id: number): Pad | undefined {
 function findAllMeta(): Pad[] {
   return sqlite
     .prepareCached(`SELECT ${META_COLUMNS} FROM pads WHERE deleted_at IS NULL ORDER BY id`)
+    .all()
+    .map(rowToPadMeta);
+}
+
+// The start of each body, for callers that must derive a pad's title: the
+// label comes from the first line, so a short prefix is all they need — never
+// the whole body. That prefix is CONTENT: hand it out only through the
+// reveal rule in padService (a locked pad's title stays hidden until unlock).
+function findAllMetaWithHead(): Pad[] {
+  return sqlite
+    .prepareCached(
+      `SELECT ${META_COLUMNS}, CASE WHEN title IS NULL THEN substr(text, 1, 400) END AS head FROM pads WHERE deleted_at IS NULL ORDER BY id`
+    )
     .all()
     .map(rowToPadMeta);
 }
@@ -203,6 +218,37 @@ function updatePassword(id: number, passwordHash: string | null): Pad | null {
   return findById(id) || null;
 }
 
+/**
+ * Set (null clears) a pad's explicit title and keep the search index in step,
+ * as one transaction: the FTS row is what makes the title findable, and a
+ * title stored without its index entry would be a rename that search ignores
+ * until the next reboot. The throttled content sync never touches `title`, so
+ * this is the only writer. Null for a pad that is missing or in the trash.
+ */
+function updateTitle(id: number, title: string | null): Pad | null {
+  const db = sqlite.getDb();
+  let renamed = false;
+  const run = db.transaction(() => {
+    const row = sqlite
+      .prepareCached('UPDATE pads SET title = ? WHERE id = ? AND deleted_at IS NULL RETURNING id')
+      .get(title, id);
+    if (!row) return;
+    // An empty string rather than NULL: that is how the insert trigger and
+    // the boot reconcile write an unnamed pad, and the index rows stay uniform.
+    sqlite
+      .prepareCached("UPDATE pad_search SET title = COALESCE(?, '') WHERE id = ?")
+      .run(title, id);
+    renamed = true;
+  });
+  run();
+  if (!renamed) return null;
+  // Same idea as updatePassword, without the re-read: only the title field of
+  // the cached entry is stale, and the caller already knows the new value.
+  const hit = bodyCache.get(id);
+  if (hit) hit.title = title;
+  return findByIdMeta(id) ?? null;
+}
+
 function remove(id: number): void {
   bodyCache.delete(id);
   sqlite.prepareCached('DELETE FROM pads WHERE id = ?').run(id);
@@ -243,7 +289,11 @@ function restorePad(id: number): Pad | null {
     // Re-enter the FTS index. Reads the body inline: restores are rare and
     // user-initiated, unlike the per-keystroke paths this module optimizes.
     const pad = db.prepare('SELECT * FROM pads WHERE id = ?').get(id);
-    db.prepare('INSERT INTO pad_search(id, title, content) VALUES (?, ?, ?)').run(id, '', pad.text);
+    db.prepare('INSERT INTO pad_search(id, title, content) VALUES (?, ?, ?)').run(
+      id,
+      pad.title ?? '',
+      pad.text
+    );
     restored = rowToPad(pad);
   });
   run();
@@ -252,8 +302,10 @@ function restorePad(id: number): Pad | null {
 }
 
 // Trash lookups deliberately bypass the `deleted_at IS NULL` filter — they
-// exist to see the trash. charCount rides along for the trash list UI.
-const TRASH_META_COLUMNS = `${META_COLUMNS}, LENGTH(text) AS char_count`;
+// exist to see the trash. charCount rides along for the trash list UI, and so
+// does the head of the body: a trashed pad is identified by its title, which
+// may be a derived one.
+const TRASH_META_COLUMNS = `${META_COLUMNS}, LENGTH(text) AS char_count, substr(text, 1, 400) AS head`;
 
 function trashRowToPad(row: any): Pad & { charCount: number } {
   return { ...rowToPadMeta(row), charCount: row.char_count ?? 0 };
@@ -320,11 +372,14 @@ const SEARCH_RESULT_LIMIT = 20;
 function searchPads(matchQuery: string, padIds: number[], shortTokens: string[] = []): SearchRow[] {
   if (padIds.length === 0) return [];
   const db = sqlite.getDb();
-  // bm25() gives relevance ranking; lower score = better match.
-  // FTS5 requires the MATCH / bm25() operand to reference the virtual table by
-  // its actual name (aliasing it as `s MATCH` fails with "no such column: s").
+  // bm25() gives relevance ranking; lower score = better match. The column
+  // weights follow the table's column order (id, title, content): a hit on the
+  // title outranks a hit on the body, where a term merely repeated a lot would
+  // otherwise win. FTS5 requires the MATCH / bm25() operand to reference the
+  // virtual table by its actual name (aliasing it as `s MATCH` fails with "no
+  // such column: s").
   const idFilter = padIds.map(() => '?').join(',');
-  const short = likeConstraints(shortTokens, 's.content');
+  const short = likeConstraints(shortTokens, 's.');
   const where = ['pad_search MATCH ?', `s.id IN (${idFilter})`, short.where]
     .filter(Boolean)
     .join(' AND ');
@@ -334,7 +389,7 @@ function searchPads(matchQuery: string, padIds: number[], shortTokens: string[] 
        FROM pad_search s
        JOIN pads p ON p.id = s.id
        WHERE ${where}
-       ORDER BY bm25(pad_search)
+       ORDER BY bm25(pad_search, 1.0, 8.0, 1.0)
        LIMIT ${SEARCH_RESULT_LIMIT}`
     )
     .all(matchQuery, ...padIds, ...short.params);
@@ -399,29 +454,32 @@ function escapeLike(token: string): string {
   return token.replace(/[\\%_]/g, (c) => `\\${c}`);
 }
 
-// One LIKE constraint per short token, ANDed: `%tok%` with ESCAPE so user
-// input cannot inject % or _ wildcards. `column` qualifies the FTS content
-// column when the query joins other tables.
-function likeConstraints(
-  tokens: string[],
-  column = 'content'
-): { where: string; params: string[] } {
-  const escaped = tokens.map((t) => `%${escapeLike(t)}%`);
-  return {
-    where: escaped.map(() => `${column} LIKE ? ESCAPE '\\'`).join(' AND '),
-    params: escaped,
-  };
+// One constraint per short token, ANDed: `(content LIKE %tok% OR title LIKE
+// %tok%)`, with ESCAPE so user input cannot inject % or _ wildcards. The
+// title column is searched too: a two-character title ("周会") can only be
+// found this way, since neither it nor the query is expressible by the
+// trigram index. `prefix` qualifies the FTS columns when the query joins
+// other tables.
+function likeConstraints(tokens: string[], prefix = ''): { where: string; params: string[] } {
+  const params: string[] = [];
+  const clauses = tokens.map((t) => {
+    const pattern = `%${escapeLike(t)}%`;
+    params.push(pattern, pattern);
+    return `(${prefix}content LIKE ? ESCAPE '\\' OR ${prefix}title LIKE ? ESCAPE '\\')`;
+  });
+  return { where: clauses.join(' AND '), params };
 }
 
 /**
- * Short-token (1–2 unicode chars) substring search over `pad_search`,
- * restricted to `padIds`. No relevance ranking — LIKE has none — but the
- * caller's pad-id filter still precedes the cap (see SEARCH_RESULT_LIMIT).
+ * Short-token (1–2 unicode chars) substring search over `pad_search` titles
+ * and bodies, restricted to `padIds`. No relevance ranking — LIKE has none —
+ * but the caller's pad-id filter still precedes the cap (see
+ * SEARCH_RESULT_LIMIT).
  */
 function searchPadsLike(tokens: string[], padIds: number[]): SearchRow[] {
   if (tokens.length === 0 || padIds.length === 0) return [];
   const db = sqlite.getDb();
-  const { where, params } = likeConstraints(tokens, 's.content');
+  const { where, params } = likeConstraints(tokens, 's.');
   const idFilter = padIds.map(() => '?').join(',');
   return db
     .prepare(
@@ -484,13 +542,16 @@ function rowToPad(row: any): Pad {
     deletedAt: row.deleted_at ?? null,
     lastRevisionAt: row.last_revision_at ?? null,
     lastRevisionVersion: row.last_revision_version ?? 0,
+    title: row.title ?? null,
+    ...(row.head != null ? { head: row.head } : {}),
   };
 }
 
 // Used for the metadata-only queries. `text` is intentionally empty: these
 // rows exist for listing, lock checks and permission decisions, and any code
 // that needs the document body must go through findById / findAll. Unlike
-// `text`, `textVersion` carries the real value (see META_COLUMNS).
+// `text`, `textVersion` carries the real value (see META_COLUMNS), and so does
+// `title`. `head` is present only on rows from the with-head queries.
 function rowToPadMeta(row: any): Pad {
   return {
     id: row.id,
@@ -503,6 +564,8 @@ function rowToPadMeta(row: any): Pad {
     deletedAt: row.deleted_at ?? null,
     lastRevisionAt: row.last_revision_at ?? null,
     lastRevisionVersion: row.last_revision_version ?? 0,
+    title: row.title ?? null,
+    ...(row.head != null ? { head: row.head } : {}),
   };
 }
 
@@ -511,9 +574,11 @@ module.exports = {
   findByIdMeta,
   findAll,
   findAllMeta,
+  findAllMetaWithHead,
   count,
   create,
   updateText,
+  updateTitle,
   updatePassword,
   syncRevisionMetaCache,
   remove,

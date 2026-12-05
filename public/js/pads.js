@@ -1,10 +1,76 @@
 import { state, $, showToast, getPadToken, setPadToken, findPad, getFilesForPad, dropPadState } from './core.js';
-import { fetchState, fetchPadContent, createPadApi, deletePadApi } from './server.js';
+import { fetchState, fetchPadContent, createPadApi, deletePadApi, renamePadApi } from './server.js';
 import { renderFilesList, updateTextStats } from './files.js';
 import { connectWS } from './ws.js';
 import { showUnlockModal, showConfirmModal } from './modals.js';
 import { syncHashForPad } from './router.js';
 import { showRevisionModal } from './history.js';
+import { openModal, closeModal, withPending } from './modal-manager.js';
+import { isReadOnly } from './write-access.js';
+
+const PAGE_TITLE = document.title;
+
+// Keep this in step with src/utils/padTitle.ts.
+function derivePadTitle(text) {
+  for (const rawLine of text.slice(0, 400).split('\n')) {
+    if (/^\s*!\[[^\]]*\]\([^)]*\)\s*$/.test(rawLine)) continue;
+    const line = rawLine.replace(/\*\*|__|`/g, '')
+      .replace(/^[\s>#]+/, '')
+      .replace(/^(?:[-*+]|\d+[.)])\s+/, '')
+      .replace(/(?<!!)\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/\s+/g, ' ').replace(/^[\s*~_]+|[\s*~_]+$/g, '').trim();
+    if (!line) continue;
+    const chars = Array.from(line);
+    return chars.length > 30 ? `${chars.slice(0, 30).join('')}…` : line;
+  }
+  return null;
+}
+
+function writeTabLabel(btn, pad, title) {
+  btn.textContent = title || pad.id;
+  btn.title = `${title || `手记 ${pad.id}`}${pad.hasPassword ? '（已上锁）' : ''}`;
+}
+
+export function updateCurrentPadTitle(text, padId = state.currentPadId) {
+  if (padId !== state.currentPadId) return;
+  const pad = findPad(padId);
+  if (!pad || (pad.hasPassword && !getPadToken(padId))) return;
+  const title = pad.explicitTitle || derivePadTitle(text);
+  pad.title = title;
+  const btn = $(`[data-testid="pad-tab-${padId}"]`);
+  if (btn) writeTabLabel(btn, pad, title);
+  document.title = title ? `${title} · ${PAGE_TITLE}` : PAGE_TITLE;
+}
+
+function showRenameModal(padId) {
+  const pad = findPad(padId);
+  if (!pad) return;
+  if (isReadOnly()) return showToast('只读模式下无法重命名', 'error');
+  const modal = $('#pad-rename-modal');
+  const input = $('#pad-rename-input');
+  const error = $('#pad-rename-error');
+  const submit = $('#pad-rename-submit');
+  input.value = pad.explicitTitle || '';
+  error.hidden = true;
+  $('#pad-rename-cancel').onclick = () => closeModal(modal);
+  $('#pad-rename-form').onsubmit = (event) => {
+    event.preventDefault();
+    withPending(submit, async () => {
+      error.hidden = true;
+      try {
+        await renamePadApi(padId, input.value);
+        closeModal(modal);
+        await refreshPads();
+      } catch (err) {
+        error.textContent = err.message;
+        error.hidden = false;
+      }
+    });
+  };
+  openModal(modal);
+  input.focus();
+  input.select();
+}
 
 // --- Pad Tabs ---
 
@@ -12,13 +78,15 @@ export function renderPadTabs() {
   const container = $('#pad-tabs');
   container.innerHTML = '';
 
-  function addPadBtn(pad, label) {
+  function addPadBtn(pad) {
     const btn = document.createElement('button');
     btn.className = 'pad-btn' + (pad.id === state.currentPadId ? ' active' : '');
     btn.dataset.testid = `pad-tab-${pad.id}`;
+    btn.dataset.padId = String(pad.id);
+    btn.setAttribute('aria-current', pad.id === state.currentPadId ? 'true' : 'false');
     if (pad.hasPassword) btn.classList.add('locked');
-    btn.textContent = label || pad.id;
-    btn.title = pad.hasPassword ? `手记 ${pad.id}（已上锁）` : `手记 ${pad.id}`;
+    writeTabLabel(btn, pad, pad.title);
+    btn.addEventListener('dblclick', () => showRenameModal(pad.id));
     btn.addEventListener('click', () => {
       if (state.longPressed) { state.longPressed = false; return; }
       switchPad(pad.id);
@@ -58,6 +126,9 @@ export function renderPadTabs() {
     addPadBtn(pad);
   }
 
+  const active = findPad(state.currentPadId);
+  document.title = active?.title ? `${active.title} · ${PAGE_TITLE}` : PAGE_TITLE;
+
   // Add [+] button
   const addBtn = document.createElement('button');
   addBtn.className = 'pad-add-btn';
@@ -70,6 +141,7 @@ export function renderPadTabs() {
 
 export async function switchPad(padId) {
   if (padId === state.currentPadId) return;
+  $('#text-input').blur();
   // Persist the OLD pad's in-flight op / pending edits into its offline queue
   // BEFORE touching shared connection state, so they can't be lost or leak
   // into the new pad (P1 #3). The per-pad sync map keeps the old pad's shadow
@@ -79,11 +151,12 @@ export async function switchPad(padId) {
     const { sendTextNow } = await import('./text-sync.js');
     await sendTextNow(state.currentPadId);
   }
-  const { requeueInflight } = await import('./text-sync.js');
+  const { requeueInflight, cancelPendingImagePastes, setEditorText } = await import('./text-sync.js');
   requeueInflight(state.currentPadId);
+  cancelPendingImagePastes();
 
   state.currentPadId = padId;
-  $('#text-input').value = '';
+  setEditorText($('#text-input'), '');
   updateTextStats();
 
   renderPadTabs();
@@ -105,6 +178,8 @@ export async function createPad() {
       hasPassword: data.hasPassword || false,
       createdAt: Date.now(),
       ownerUserId: data.ownerUserId || null,
+      title: null,
+      explicitTitle: null,
     };
     state.pads.push(newPad);
     renderPadTabs();
@@ -224,6 +299,7 @@ function showPadContextMenu(padId, x, y) {
   contextMenuEl = document.createElement('div');
   contextMenuEl.className = 'pad-context-menu';
   contextMenuEl.innerHTML = `
+    <button type="button" class="pad-context-item" data-action="rename">重命名</button>
     <button type="button" class="pad-context-item" data-action="history">历史版本</button>
     <button type="button" class="pad-context-item pad-context-danger" data-action="trash">移到回收站</button>`;
   document.body.appendChild(contextMenuEl);
@@ -239,7 +315,8 @@ function showPadContextMenu(padId, x, y) {
     if (!item) return;
     const action = item.dataset.action;
     closePadContextMenu();
-    if (action === 'history') showRevisionModal(padId);
+    if (action === 'rename') showRenameModal(padId);
+    else if (action === 'history') showRevisionModal(padId);
     else if (action === 'trash') showTrashPadConfirm(padId);
   });
   // Dismiss on any outside click / Esc / scroll / resize; capture phase so it
@@ -275,12 +352,13 @@ async function showTrashPadConfirm(padId) {
             .filter(p => p.id !== padId)
             .sort((a, b) => a.createdAt - b.createdAt)[0];
           if (nextPad) {
-            state.currentPadId = nextPad.id;
-            await loadPadContent();
-            connectWS();
-            syncHashForPad(nextPad.id);
+            await switchPad(nextPad.id);
           } else {
-            // Zero pads left: the URL must stop naming the trashed pad.
+            const { cancelPendingImagePastes, setEditorText } = await import('./text-sync.js');
+            cancelPendingImagePastes();
+            setEditorText($('#text-input'), '');
+            updateTextStats();
+            state.currentPadId = null;
             history.replaceState(null, '', location.pathname + location.search);
           }
         }

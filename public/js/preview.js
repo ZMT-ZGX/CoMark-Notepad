@@ -5,58 +5,118 @@
  * plus a floating TOC (h1–h3) that scrolls the preview body smoothly.
  */
 
-import { state, $, padAuthHeaders, escapeHtml } from './core.js';
+import { state, $, padAuthHeaders, findPad, getPadToken, showToast } from './core.js';
 import { openModal, closeModal } from './modal-manager.js';
+import { isInlineImageType } from './files.js';
+
+let activePreview;
+
+function disposePreview() {
+  if (!activePreview) return;
+  activePreview.controller.abort();
+  for (const url of activePreview.urls) URL.revokeObjectURL(url);
+  activePreview = null;
+  $('#preview-body').replaceChildren();
+}
+
+function beginPreview(title) {
+  disposePreview();
+  const preview = { controller: new AbortController(), urls: [] };
+  activePreview = preview;
+  $('#preview-title').textContent = title;
+  const body = $('#preview-body');
+  body.className = 'preview-body is-loading';
+  body.textContent = '正在排版';
+  const toc = $('#preview-toc');
+  toc.hidden = true;
+  toc.replaceChildren();
+  openModal('preview-modal');
+  return preview;
+}
+
+function isActive(preview) {
+  return preview === activePreview && !$('#preview-modal').hidden;
+}
+
+async function loadAttachmentImage(preview, img, src, padId) {
+  try {
+    const res = await fetch(src, {
+      headers: padAuthHeaders(padId),
+      signal: preview.controller.signal,
+      redirect: 'error',
+    });
+    const mime = res.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+    if (!res.ok || !isInlineImageType(mime)) return;
+    const blob = await res.blob();
+    if (!isActive(preview)) return;
+    const url = URL.createObjectURL(blob);
+    preview.urls.push(url);
+    img.src = url;
+  } catch (err) {
+    if (err.name !== 'AbortError') console.warn('Could not load preview image', err);
+  }
+}
+
+function renderMarkdown(preview, markdown, padId) {
+  if (!isActive(preview)) return;
+  const body = $('#preview-body');
+  body.className = 'preview-body';
+  if (typeof marked === 'undefined' || typeof DOMPurify === 'undefined') {
+    const plain = document.createElement('pre');
+    plain.textContent = markdown;
+    body.replaceChildren(plain);
+    return;
+  }
+
+  const fragment = DOMPurify.sanitize(marked.parse(markdown, { async: false }), {
+    RETURN_DOM_FRAGMENT: true,
+    FORBID_TAGS: ['style', 'form', 'input', 'button', 'template', 'noscript', 'iframe'],
+    FORBID_ATTR: ['style', 'srcdoc', 'formaction'],
+  });
+  const attachments = [];
+  for (const img of fragment.querySelectorAll('img')) {
+    const src = img.getAttribute('src');
+    if (!src || !/^\/api\/files\/[a-zA-Z0-9_-]+$/.test(src)) continue;
+    img.removeAttribute('src');
+    img.removeAttribute('srcset');
+    attachments.push({ img, src });
+  }
+  body.replaceChildren(fragment);
+  buildToc(body, $('#preview-toc'));
+  for (const { img, src } of attachments) void loadAttachmentImage(preview, img, src, padId);
+}
 
 export async function openMarkdownPreview(file) {
-  const modal = $('#preview-modal');
-  const titleEl = $('#preview-title');
-  const bodyEl = $('#preview-body');
-  const tocEl = document.getElementById('preview-toc');
-  state.previewTargetId = file.id;
-  titleEl.textContent = file.originalName;
-  bodyEl.className = 'preview-body is-loading';
-  bodyEl.textContent = '正在排版';
-  if (tocEl) tocEl.innerHTML = '';
-  openModal(modal);
-
+  const preview = beginPreview(file.originalName);
+  const padId = file.padId || state.currentPadId;
   try {
-    // Header only — never put padToken in the URL (access / proxy logs).
     const res = await fetch(`/api/files/${file.id}`, {
-      headers: padAuthHeaders(file.padId || state.currentPadId),
+      headers: padAuthHeaders(padId),
+      signal: preview.controller.signal,
     });
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       throw new Error(data.error || `HTTP ${res.status}`);
     }
-    const markdown = await res.text();
-    if (state.previewTargetId !== file.id) return;
-    let html;
-    if (typeof marked === 'undefined' || typeof DOMPurify === 'undefined') {
-      // No sanitizer available — never fall through to innerHTML with raw
-      // output. Escaping into <pre> keeps the content readable and inert.
-      html = `<pre>${escapeHtml(markdown)}</pre>`;
-    } else {
-      // marked passes raw HTML through from the source document, so DOMPurify
-      // is the only gate before innerHTML. Pin a version past the nesting-based
-      // mXSS advisories and additionally forbid the constructs that carry no
-      // meaning in a rendered Markdown document — belt and braces, because a
-      // future sanitizer bypass should not immediately become stored XSS.
-      html = DOMPurify.sanitize(marked.parse(markdown, { async: false }), {
-        FORBID_TAGS: ['style', 'form', 'input', 'button', 'template', 'noscript', 'iframe'],
-        FORBID_ATTR: ['style', 'srcdoc', 'formaction'],
-      });
-    }
-    bodyEl.className = 'preview-body';
-    bodyEl.innerHTML = html;
-
-    // Build TOC from rendered headings
-    buildToc(bodyEl, tocEl);
-  } catch (e) {
-    if (state.previewTargetId !== file.id) return;
-    bodyEl.className = 'preview-body is-error';
-    bodyEl.textContent = e.message || 'Failed to load preview';
+    renderMarkdown(preview, await res.text(), padId);
+  } catch (err) {
+    if (!isActive(preview)) return;
+    const body = $('#preview-body');
+    body.className = 'preview-body is-error';
+    body.textContent = err.message || '无法加载预览';
   }
+}
+
+export function openPadPreview() {
+  const padId = state.currentPadId;
+  const pad = findPad(padId);
+  if (!pad) return;
+  if (pad.hasPassword && !getPadToken(padId)) {
+    showToast('请先解锁这份手记');
+    return;
+  }
+  const preview = beginPreview(pad.title || `手记 ${pad.id}`);
+  renderMarkdown(preview, $('#text-input').value, padId);
 }
 
 function buildToc(bodyEl, tocEl) {
@@ -86,15 +146,17 @@ function buildToc(bodyEl, tocEl) {
 }
 
 export function closeMarkdownPreview() {
-  const modal = $('#preview-modal');
-  if (!modal || modal.hidden) return;
-  closeModal(modal);
-  $('#preview-body').innerHTML = '';
-  const tocEl = document.getElementById('preview-toc');
-  if (tocEl) tocEl.innerHTML = '';
+  closeModal('preview-modal');
+  disposePreview();
 }
 
 export function initPreview() {
-  const closeBtn = $('#preview-close');
-  if (closeBtn) closeBtn.addEventListener('click', closeMarkdownPreview);
+  $('#preview-close').addEventListener('click', closeMarkdownPreview);
+  $('#pad-preview-btn').addEventListener('click', openPadPreview);
+  const modal = $('#preview-modal');
+  // Escape and mobile gestures close the overlay through the modal manager.
+  const observer = new MutationObserver(() => {
+    if (modal.hidden) disposePreview();
+  });
+  observer.observe(modal, { attributes: true, attributeFilter: ['hidden'] });
 }

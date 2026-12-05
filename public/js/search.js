@@ -128,7 +128,7 @@ function buildSearchResult(result, q) {
   btn.dataset.padId = String(result.id);
   const idEl = document.createElement('div');
   idEl.className = 'search-result-id';
-  idEl.textContent = `手记 ${result.id}${result.kind === 'pad-id' ? ' · 直达' : ''}`;
+  idEl.textContent = `${result.title ? `${result.title} · ` : '手记 '}${result.id}${result.kind === 'pad-id' ? ' · 直达' : ''}`;
   const snippet = document.createElement('div');
   snippet.className = 'search-result-snippet';
   appendSnippet(snippet, result.snippet, result.content);

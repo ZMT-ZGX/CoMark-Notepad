@@ -12,6 +12,7 @@ import { toggleInviteModal } from './invitation.js';
 import { sendTextNow } from './text-sync.js';
 import { closeAllModals } from './modal-manager.js';
 import { exportMarkdown } from './export.js';
+import { openPadPreview } from './preview.js';
 
 /* global hotkeys */
 
@@ -134,6 +135,12 @@ export function initShortcuts(hotkeysFn) {
     $('#search-btn')?.click();
   });
 
+  // Ctrl/Cmd + Shift + P  →  Preview current pad body as Markdown
+  hotkeysFn('ctrl+shift+p, command+shift+p', (e) => {
+    e.preventDefault();
+    openPadPreview();
+  });
+
   // ── Pad switching: Ctrl/Cmd + 1-9 ──────────────────────────────
 
   for (let i = 1; i <= 9; i++) {
@@ -173,6 +180,8 @@ function showShortcutsHelp() {
     [`${mod}+L`, '设置口令'],
     [`${mod}+U`, '上传文件'],
     [`${mod}+F`, '搜索文件'],
+    [`${mod}+Shift+F`, '全文搜索'],
+    [`${mod}+Shift+P`, '预览正文'],
     [`${mod}+1-9`, '切换手记'],
     [`${mod}+,`, '切换主题'],
     [`${mod}+K`, '查看快捷键'],

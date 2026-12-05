@@ -41,6 +41,19 @@ export async function createPadApi() {
   return res.json();
 }
 
+export async function renamePadApi(padId, title) {
+  const headers = padAuthHeaders(padId, { 'Content-Type': 'application/json' });
+  if (state.adminToken) headers['X-Admin-Token'] = state.adminToken;
+  const res = await fetch(`/api/pads/${padId}`, {
+    method: 'PATCH',
+    headers,
+    body: JSON.stringify({ title }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || '重命名失败');
+  return data;
+}
+
 export async function deletePadApi(padId) {
   const res = await fetch(`/api/pads/${padId}`, {
     method: 'DELETE',
@@ -305,29 +318,34 @@ export function uploadWithProgress(formData, padToken, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/upload');
-    xhr.responseType = 'json';
     xhr.timeout = 300000; // 5 minutes
     if (padToken) xhr.setRequestHeader('X-Pad-Token', padToken);
 
     xhr.upload.addEventListener('progress', (e) => {
       if (!e.lengthComputable) return;
-      onProgress(Math.round((e.loaded / e.total) * 100));
+      onProgress?.(Math.round((e.loaded / e.total) * 100));
     });
 
     xhr.addEventListener('load', () => {
-      const data = xhr.response && typeof xhr.response === 'object'
-        ? xhr.response
-        : safeJsonParse(xhr.responseText);
-      if (xhr.status >= 200 && xhr.status < 300) {
+      const data = safeJsonParse(xhr.responseText);
+      if (xhr.status >= 200 && xhr.status < 300 && typeof data?.id === 'string') {
         resolve(data);
         return;
       }
-      reject(new Error(data?.error || 'Upload failed'));
+      const error = new Error(data?.error || `Upload failed (HTTP ${xhr.status})`);
+      error.status = xhr.status;
+      reject(error);
     });
 
-    xhr.addEventListener('error', () => reject(new Error('Upload failed')));
+    function rejectNetworkError(message) {
+      const error = new Error(message);
+      error.isNetworkError = true;
+      reject(error);
+    }
+
+    xhr.addEventListener('error', () => rejectNetworkError('Upload failed'));
     xhr.addEventListener('abort', () => reject(new Error('Upload canceled')));
-    xhr.addEventListener('timeout', () => reject(new Error('Upload timed out')));
+    xhr.addEventListener('timeout', () => rejectNetworkError('Upload timed out'));
     xhr.send(formData);
   });
 }

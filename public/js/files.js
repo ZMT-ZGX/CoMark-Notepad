@@ -300,6 +300,30 @@ export function stopTimeLabelUpdater() {
 
 // --- File Upload ---
 
+const INLINE_IMAGE_TYPES = new Set([
+  'image/apng', 'image/avif', 'image/bmp', 'image/gif', 'image/jpeg', 'image/png',
+  'image/tiff', 'image/vnd.microsoft.icon', 'image/webp', 'image/x-icon',
+]);
+
+export function isInlineImageType(type) {
+  return INLINE_IMAGE_TYPES.has(type);
+}
+
+export async function uploadPadAttachment(file, padId, onProgress) {
+  const formData = new FormData();
+  formData.append('padId', String(padId));
+  if (state.wsId && state.ws?.padId === padId) formData.append('_wsId', state.wsId);
+  formData.append('file', file, file.name);
+
+  const uploadedFile = await uploadWithProgress(formData, getPadToken(padId), onProgress);
+  upsertLocalFile(uploadedFile);
+  if (padId === state.currentPadId) {
+    addFileToList(uploadedFile, true);
+    updateFilesEmpty();
+  }
+  return uploadedFile;
+}
+
 /**
  * Collect files from a ClipboardData object.
  * Handles two cases:
@@ -387,17 +411,11 @@ export function initFileUpload() {
   // silently breaks it. clipboardData.files is empty when only text is on the
   // clipboard, so this never disturbs pasting text into the notepad.
   //
-  // One exception: when the caret is in the notepad textarea AND the clipboard
-  // holds an image, text-sync.js (handleImagePaste) embeds it inline as a
-  // Markdown data-URL. We defer to that path so an image isn't both embedded and
-  // uploaded. Non-image files (PDF, docx, …) always upload.
+  // The editor handles its image paste before the event bubbles here.
   document.addEventListener('paste', (e) => {
+    if (e.defaultPrevented) return;
     const files = collectClipboardFiles(e.clipboardData);
     if (files.length === 0) return;
-
-    const inTextarea = document.activeElement?.id === 'text-input';
-    const allImages = files.every((f) => f.type.startsWith('image/'));
-    if (inTextarea && allImages) return; // handled by text-sync inline-image paste
 
     e.preventDefault();
     showUploadConfirm(files);
@@ -516,18 +534,9 @@ async function uploadFile(file, shouldConvert = false, onProgress) {
   }
 
   const padId = state.currentPadId;
-  const padToken = getPadToken(padId);
-
-  const formData = new FormData();
-  formData.append('file', file, file.name);
-  if (state.wsId) formData.append('_wsId', state.wsId);
-  formData.append('padId', String(padId));
 
   try {
-    const uploadedFile = await uploadWithProgress(formData, padToken, onProgress || (() => {}));
-    upsertLocalFile(uploadedFile);
-    addFileToList(uploadedFile, true);
-    updateFilesEmpty();
+    const uploadedFile = await uploadPadAttachment(file, padId, onProgress);
     showToast(`已上传 ${file.name}`, 'success');
 
     if (shouldConvert && isConvertible(uploadedFile.originalName) && uploadedFile.size <= state.convertCapabilities.maxBytes) {

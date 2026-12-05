@@ -31,3 +31,5 @@ export type UnlockInput = z.infer<typeof UnlockSchema>;
 export type RevisionRestoreInput = z.infer<typeof RevisionRestoreSchema>;
 
 export { UpdateTextSchema, SetPasswordSchema, UnlockSchema, RevisionRestoreSchema };
+
+export const RenamePadSchema = z.object({ title: z.string().nullable() });

@@ -12,10 +12,10 @@
  * keeps each pad's reliable-delivery state isolated (P1 #3).
  */
 
-import { state, $, showToast, getPadSync } from './core.js';
-import { updateTextStats, scheduleTextStats } from './files.js';
+import { state, $, showToast, getPadSync, getPadToken, findPad, MAX_FILE_SIZE } from './core.js';
+import { updateTextStats, scheduleTextStats, isInlineImageType, uploadPadAttachment } from './files.js';
 import { updatePadText } from './server.js';
-import { loadPadContent } from './pads.js';
+import { loadPadContent, updateCurrentPadTitle } from './pads.js';
 import { isReadOnly } from './write-access.js';
 
 const textarea = () => $('#text-input');
@@ -94,6 +94,7 @@ function endComposition() {
   // final local text and it is safe to make it the pending target.
   getPadSync(padId).pendingTarget = textarea().value;
   applyPendingRemoteText(padId);
+  for (const insert of deferredImagePastes.splice(0)) insert();
   sendText();
 }
 
@@ -145,7 +146,7 @@ function mapCaret(oldText, newText, caret) {
 
 // Replace the editor contents while keeping the selection anchored to the same
 // logical place in the document.
-function setEditorText(ta, nextText) {
+export function setEditorText(ta, nextText) {
   if (ta.value === nextText) return;
   const start = mapCaret(ta.value, nextText, ta.selectionStart);
   const end = mapCaret(ta.value, nextText, ta.selectionEnd);
@@ -155,6 +156,7 @@ function setEditorText(ta, nextText) {
   } catch {
     /* selection is unavailable for this element type */
   }
+  updateCurrentPadTitle(ta.value, state.currentPadId);
 }
 
 // --- Reliable delivery primitives (per-pad) ---
@@ -587,7 +589,7 @@ function sendText() {
   // Read-only mode (gated deployment, no write grant): never build a patch.
   // The textarea is also readOnly, so this is belt-and-braces against
   // programmatic value changes.
-  if (isReadOnly()) return;
+  if (isReadOnly() || !findPad(state.currentPadId)) return;
   const sync = getPadSync(state.currentPadId);
   sync.pendingTarget = textarea().value;
   clearTimeout(state.sendTimeout);
@@ -655,47 +657,103 @@ export function flushPatchQueue(padId = state.currentPadId) {
   pump(padId);
 }
 
-/**
- * Handle image paste → convert data URL → insert as Markdown image reference.
- * The base64 data is stored in SQLite text column, but the server rejects pads
- * whose text exceeds 100k characters, and base64 inflates ~4/3 — so cap the
- * embedded data URL well under that to avoid a server nack (P2 #6).
- */
-function handleImagePaste(e) {
-  if (isReadOnly()) return;
-  const items = e.clipboardData?.items;
-  if (!items) return;
-  for (const item of items) {
-    if (!item.type.startsWith('image/')) continue;
-    e.preventDefault();
-    const file = item.getAsFile();
-    if (!file) continue;
-    if (file.size > 2 * 1024 * 1024) {
-      showToast('Image too large (max 2MB)');
-      continue;
-    }
+const MAX_EMBEDDED_IMAGE_LENGTH = 75_000;
+const MAX_PAD_TEXT_LENGTH = 100_000;
+const deferredImagePastes = [];
+let imagePasteGeneration = 0;
+
+export function cancelPendingImagePastes() {
+  imagePasteGeneration++;
+  deferredImagePastes.length = 0;
+}
+
+function findClipboardImage(clipboardData) {
+  if (!clipboardData) return null;
+  return Array.from(clipboardData.files).find((file) => file.type.startsWith('image/'))
+    ?? Array.from(clipboardData.items)
+      .find((item) => item.kind === 'file' && item.type.startsWith('image/'))?.getAsFile();
+}
+
+function embedClipboardImage(file) {
+  if (!isInlineImageType(file.type)) throw new Error('This image type cannot be embedded offline');
+  // Check the encoded size before reading the blob into memory.
+  const encodedLength = `data:${file.type};base64,`.length + 4 * Math.ceil(file.size / 3);
+  if (encodedLength > MAX_EMBEDDED_IMAGE_LENGTH) throw new Error('Image too large to embed (max ~56KB)');
+  return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = reader.result;
-      const currentText = textarea().value;
-      if (typeof dataUrl === 'string' && (dataUrl.length > 75000 || currentText.length + dataUrl.length + 8 > 100000)) {
-        showToast('Image too large to embed (max ~56KB)');
-        return;
-      }
-      const ta2 = textarea();
-      const pos = ta2.selectionStart;
-      const alt = file.name || 'image';
-      const insert = `![${alt}](${dataUrl})\n`;
-      ta2.value = ta2.value.slice(0, pos) + insert + ta2.value.slice(ta2.selectionEnd);
-      ta2.selectionStart = ta2.selectionEnd = pos + insert.length;
-      // Do NOT advance lastSyncedText here — let sendText() compute the real
-      // diff from the previous shadow so the image is actually pushed to peers.
-      sendText();
-      updateTextStats();
-    };
+    reader.addEventListener('load', () => resolve(reader.result));
+    reader.addEventListener('error', () => reject(new Error('Failed to read clipboard image')));
     reader.readAsDataURL(file);
-    break; // Only handle first image
+  });
+}
+
+async function handleImagePaste(e) {
+  const file = findClipboardImage(e.clipboardData);
+  if (!file) return;
+  e.preventDefault();
+  if (isReadOnly()) return;
+
+  const padId = state.currentPadId;
+  const pad = findPad(padId);
+  if (!pad || (pad.hasPassword && !getPadToken(padId))) return;
+  if (file.size === 0 || file.size > MAX_FILE_SIZE) {
+    showToast('图片为空或超过 100 MB', 'error');
+    return;
   }
+  const generation = imagePasteGeneration;
+  const padToken = getPadToken(padId);
+  const ta = e.currentTarget;
+  const originalText = ta.value;
+  const originalStart = ta.selectionStart;
+  const originalEnd = ta.selectionEnd;
+  const canInsert = () => padId === state.currentPadId && generation === imagePasteGeneration
+    && padToken === getPadToken(padId) && !isReadOnly();
+
+  let url;
+  let filename = file.name || 'image';
+  try {
+    if (navigator.onLine) {
+      try {
+        const uploaded = await uploadPadAttachment(file, padId);
+        filename = uploaded.originalName || filename;
+        url = `/api/files/${uploaded.id}`;
+      } catch (error) {
+        if (!error.isNetworkError) throw error;
+      }
+    }
+    if (!canInsert()) return;
+    if (!url) url = await embedClipboardImage(file);
+  } catch (error) {
+    if (canInsert()) showToast(error.message, 'error');
+    return;
+  }
+
+  const insertImage = () => {
+    if (!canInsert()) return;
+    const text = ta.value;
+    const start = mapCaret(originalText, text, originalStart);
+    const mappedEnd = mapCaret(originalText, text, originalEnd);
+    // Replace the selected text only if it survived edits during the upload.
+    const end = text.slice(start, mappedEnd) === originalText.slice(originalStart, originalEnd)
+      ? mappedEnd : start;
+    const alt = filename.replace(/[\r\n]/g, ' ').replace(/[\\[\]`*_<>!&]/g, '\\$&');
+    const leadingBreak = start > 0 && text[start - 1] !== '\n' ? '\n' : '';
+    const image = `${leadingBreak}![${alt}](${url})\n`;
+    const nextText = text.slice(0, start) + image + text.slice(end);
+    if (nextText.length > MAX_PAD_TEXT_LENGTH) {
+      showToast('Image does not fit within the 100,000-character pad limit', 'error');
+      return;
+    }
+
+    const moveCaret = ta.selectionStart === start && ta.selectionEnd === mappedEnd;
+    setEditorText(ta, nextText);
+    if (moveCaret) ta.setSelectionRange(start + image.length, start + image.length);
+    sendText();
+    updateTextStats();
+  };
+  if (!canInsert()) return;
+  if (composing) deferredImagePastes.push(insertImage);
+  else insertImage();
 }
 
 /**
@@ -720,7 +778,11 @@ export function initTextSync() {
   if (applyHint) {
     applyHint.addEventListener('click', () => applyPendingRemoteText());
   }
-  ta.addEventListener('input', () => { sendText(); scheduleTextStats(); });
+  ta.addEventListener('input', () => {
+    updateCurrentPadTitle(ta.value, state.currentPadId);
+    sendText();
+    scheduleTextStats();
+  });
   // Selection changes refresh the "选中 N 字" counter; debounced so dragging
   // a selection doesn't re-scan the whole document per pixel.
   document.addEventListener('selectionchange', scheduleTextStats);

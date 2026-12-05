@@ -34,9 +34,11 @@ interface DbModule {
     findByIdMeta(id: number): any;
     findAll(): any[];
     findAllMeta(): any[];
+    findAllMetaWithHead(): any[];
     count(): number;
     create(pad: any): any;
     updateText(id: number, text: string): any;
+    updateTitle(id: number, title: string | null): any;
     updatePassword(id: number, hash: string | null): any;
     remove(id: number): void;
     softDeletePad(id: number, deletedAt: number): boolean;
@@ -118,6 +120,9 @@ class SqliteDataStore implements DataStore {
   findAllPadMeta() {
     return this.db.pads.findAllMeta();
   }
+  findAllPadMetaWithHead() {
+    return this.db.pads.findAllMetaWithHead();
+  }
   countPads() {
     return this.db.pads.count();
   }
@@ -129,6 +134,9 @@ class SqliteDataStore implements DataStore {
   }
   updatePadText(id: number, text: string) {
     return this.db.pads.updateText(id, text);
+  }
+  updatePadTitle(id: number, title: string | null) {
+    return this.db.pads.updateTitle(id, title);
   }
   updatePadPassword(id: number, hash: string | null) {
     return this.db.pads.updatePassword(id, hash);
