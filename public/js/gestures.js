@@ -9,7 +9,7 @@
 
 import { state, $, showToast } from './core.js';
 import { switchPad } from './pads.js';
-import { closeAllModals, isModalOpen } from './modal-manager.js';
+import { closeAllModals, hasOpenModal } from './modal-manager.js';
 
 /* global AlloyFinger */
 
@@ -35,11 +35,7 @@ function navigatePad(direction) {
 }
 
 function anyModalOpen() {
-  return [
-    'password-modal', 'unlock-modal', 'confirm-modal',
-    'invite-modal', 'upload-confirm-modal', 'preview-modal',
-    'write-access-modal', 'profile-modal', 'members-modal',
-  ].some((id) => isModalOpen(id));
+  return hasOpenModal();
 }
 
 let gestureInstance = null;

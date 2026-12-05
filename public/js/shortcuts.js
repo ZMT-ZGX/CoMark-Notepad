@@ -13,6 +13,7 @@ import { sendTextNow } from './text-sync.js';
 import { closeAllModals } from './modal-manager.js';
 import { exportMarkdown } from './export.js';
 import { openPadPreview } from './preview.js';
+import { toggleSearch } from './search.js';
 
 /* global hotkeys */
 
@@ -132,7 +133,7 @@ export function initShortcuts(hotkeysFn) {
   // Ctrl/Cmd + Shift + F  →  Full-text pad search (FTS5)
   hotkeysFn('ctrl+shift+f, command+shift+f', (e) => {
     e.preventDefault();
-    $('#search-btn')?.click();
+    toggleSearch();
   });
 
   // Ctrl/Cmd + Shift + P  →  Preview current pad body as Markdown

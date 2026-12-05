@@ -39,8 +39,13 @@ function createRouter(fileService: any, padService: any, writeAccessService: any
       );
 
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', 'sandbox');
       res.setHeader('Content-Disposition', contentDisposition('attachment', file.originalName));
-      res.type(file.mimeType || 'application/octet-stream');
+      const rawMime = file.mimeType || 'application/octet-stream';
+      const safeMime = /(javascript|ecmascript|html|svg|xml)/i.test(rawMime)
+        ? 'application/octet-stream'
+        : rawMime;
+      res.type(safeMime);
       res.sendFile(filepath, { dotfiles: 'allow' }, (err: any) => {
         if (err && err.code === 'ENOENT') {
           if (!res.headersSent) res.status(404).json({ error: 'File not found on disk' });

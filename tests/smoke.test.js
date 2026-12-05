@@ -2044,3 +2044,223 @@ test('pad title survives FTS debounce after body edits and derived-title broadca
     await stopServer(server);
   }
 });
+
+// ── Security & Bugfix Regressions ───────────────────────────────────────────
+
+test('security: multibyte 64-char session_token does not crash HTTP or WS', async () => {
+  const server = await startServer();
+  try {
+    // 64 Unicode chars ("你" repeated 64 times = 192 UTF-8 bytes) used to throw RangeError in timingSafeEqual.
+    const badSig = '你'.repeat(64);
+    const badToken = `user1234.zzz.${badSig}`;
+    const me = await fetch(`${server.baseUrl}/api/auth/me`, {
+      headers: { Cookie: `session_token=${encodeURIComponent(badToken)}` },
+    });
+    assert.equal(me.status, 401);
+
+    const ws = new WebSocket(`${server.wsUrl}/?pad=1`, {
+      headers: {
+        Origin: server.baseUrl,
+        Cookie: `session_token=${encodeURIComponent(badToken)}`,
+      },
+    });
+    await new Promise((resolve, reject) => {
+      ws.once('open', () => ws.close());
+      ws.once('close', resolve);
+      ws.once('error', reject);
+    });
+
+    const health = await fetchJson(server.baseUrl, '/api/health');
+    assert.equal(health.response.status, 200);
+    assert.equal(health.body.status, 'ok');
+  } finally {
+    await stopServer(server);
+  }
+});
+
+test('security: isPrivateIp rejects fc/fd hostnames and allows genuine IPv6 ULA/link-local', async () => {
+  const server = await startServer();
+  try {
+    // Hostnames starting with fc/fd must NOT pass Origin check.
+    for (const badOrigin of ['https://fc0.example', 'https://fcbarcelona.com', 'https://fda.attacker.test']) {
+      const res = await fetch(`${server.baseUrl}/api/pads`, {
+        method: 'POST',
+        headers: { Origin: badOrigin },
+      });
+      assert.equal(res.status, 403, `${badOrigin} must be rejected by checkOrigin`);
+
+      const wsClosed = await new Promise((resolve) => {
+        const ws = new WebSocket(`${server.wsUrl}/?pad=1`, {
+          headers: { Origin: badOrigin },
+        });
+        ws.once('close', (code) => resolve(code));
+        ws.once('error', () => resolve(4400));
+      });
+      assert.equal(wsClosed, 4400, `${badOrigin} WS handshake must be rejected with 4400`);
+    }
+
+    // Genuine IPv6 ULA / link-local origins remain allowed on LAN deployments.
+    const okRes = await fetch(`${server.baseUrl}/api/pads`, {
+      method: 'POST',
+      headers: { Origin: 'http://[fd00::1]:3000' },
+    });
+    assert.equal(okRes.status, 200);
+  } finally {
+    await stopServer(server);
+  }
+});
+
+test('security: malformed WS request path does not crash server', async () => {
+  const net = require('node:net');
+  const crypto = require('node:crypto');
+  const server = await startServer();
+  try {
+    const port = Number(new URL(server.baseUrl).port);
+    await new Promise((resolve) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port }, () => {
+        const key = crypto.randomBytes(16).toString('base64');
+        sock.write(
+          `GET //[/broken HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n` +
+          `Origin: ${server.baseUrl}\r\n` +
+          `Upgrade: websocket\r\nConnection: Upgrade\r\n` +
+          `Sec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`
+        );
+      });
+      sock.on('data', () => {});
+      sock.once('close', resolve);
+      sock.once('error', resolve);
+      setTimeout(() => { sock.destroy(); resolve(); }, 500);
+    });
+
+    const health = await fetchJson(server.baseUrl, '/api/health');
+    assert.equal(health.response.status, 200);
+    assert.equal(health.body.status, 'ok');
+  } finally {
+    await stopServer(server);
+  }
+});
+
+test('pad password setup keeps owner active WS connection authorized for subsequent patches', async () => {
+  const server = await startServer({}, { bootstrap: false });
+  let client;
+  try {
+    const reg = await fetchJson(server.baseUrl, '/api/auth/register', { method: 'POST' });
+    const Cookie = reg.response.headers.get('set-cookie').split(';')[0];
+    const created = await fetchJson(server.baseUrl, '/api/pads', {
+      method: 'POST',
+      headers: { Cookie },
+    });
+    const padId = created.body.id;
+
+    client = await new Promise((resolve, reject) => {
+      const socket = new WebSocket(`${server.wsUrl}/?pad=${padId}`, {
+        headers: { Cookie, Origin: server.baseUrl },
+      });
+      const messages = [];
+      socket.on('message', (raw) => messages.push(JSON.parse(String(raw))));
+      socket.once('open', () => resolve({ socket, messages, wsId: null, padId, drain() { messages.length = 0; } }));
+      socket.once('error', reject);
+    });
+    await waitForMessage(client, (msg) => msg.type === 'hello');
+
+    const lockRes = await fetchJson(server.baseUrl, `/api/pads/${padId}/password`, {
+      method: 'POST',
+      headers: { Cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'secret-pass', _wsId: client.wsId }),
+    });
+    assert.equal(lockRes.response.status, 200);
+    client.drain();
+
+    const dmp = new DiffMatchPatch();
+    const patchText = dmp.patch_toText(dmp.patch_make('', 'after locking'));
+    client.socket.send(JSON.stringify({
+      type: 'patch',
+      padId,
+      data: patchText,
+      seq: 1,
+      baseVersion: 0,
+    }));
+    const ack = await waitForMessage(client, (msg) => msg.type === 'patch-ack', 2000);
+    assert.equal(ack.textVersion, 1);
+  } finally {
+    if (client) await closeClient(client);
+    await stopServer(server);
+  }
+});
+
+test('security: private pad events are not broadcast to unauthorized clients', async () => {
+  const server = await startServer();
+  let publicClient;
+  try {
+    publicClient = await createReadyClient(server.wsUrl, 1);
+    publicClient.drain();
+
+    const reg = await fetchJson(server.baseUrl, '/api/auth/register', { method: 'POST' });
+    const Cookie = reg.response.headers.get('set-cookie').split(';')[0];
+    const priv = await fetchJson(server.baseUrl, '/api/pads', {
+      method: 'POST',
+      headers: { Cookie },
+    });
+    assert.equal(priv.response.status, 200);
+    const rename = await fetchJson(server.baseUrl, `/api/pads/${priv.body.id}`, {
+      method: 'PATCH',
+      headers: { Cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Secret Private Title' }),
+    });
+    assert.equal(rename.response.status, 200);
+
+    await expectNoMessage(
+      publicClient,
+      (msg) => (msg.type === 'pad-created' || msg.type === 'pad-updated') && msg.pad?.id === priv.body.id
+    );
+  } finally {
+    if (publicClient) await closeClient(publicClient);
+    await stopServer(server);
+  }
+});
+
+test('trash restore enforces MAX_PADS ceiling and download neutralizes active HTML/script MIME', async () => {
+  const server = await startServer({}, { bootstrap: false });
+  try {
+    const reg = await fetchJson(server.baseUrl, '/api/auth/register', { method: 'POST' });
+    const Cookie = reg.response.headers.get('set-cookie').split(';')[0];
+
+    // Upload an HTML attachment and check sandbox CSP + safe MIME downgrade.
+    const pad1 = await fetchJson(server.baseUrl, '/api/pads', { method: 'POST', headers: { Cookie } });
+    assert.equal(pad1.response.status, 200);
+    const formData = new FormData();
+    formData.append('padId', String(pad1.body.id));
+    formData.append('file', new Blob(['<script>alert(1)</script>'], { type: 'text/html' }), 'xss.html');
+    const up = await fetchJson(server.baseUrl, '/api/upload', {
+      method: 'POST',
+      headers: { Cookie },
+      body: formData,
+    });
+    assert.equal(up.response.status, 200);
+
+    const dl = await fetch(`${server.baseUrl}/api/files/${up.body.id}`, { headers: { Cookie } });
+    assert.equal(dl.status, 200);
+    assert.equal(dl.headers.get('content-security-policy'), 'sandbox');
+    assert.match(dl.headers.get('content-type') || '', /^application\/octet-stream/);
+
+    // Soft-delete pad 1, fill active pads up to MAX_PADS (50), then verify restore is rejected.
+    const del = await fetchJson(server.baseUrl, `/api/pads/${pad1.body.id}`, {
+      method: 'DELETE',
+      headers: { Cookie },
+    });
+    assert.equal(del.response.status, 200);
+
+    for (let i = 0; i < 50; i++) {
+      const p = await fetchJson(server.baseUrl, '/api/pads', { method: 'POST', headers: { Cookie } });
+      assert.equal(p.response.status, 200);
+    }
+    const restore = await fetchJson(server.baseUrl, `/api/trash/${pad1.body.id}/restore`, {
+      method: 'POST',
+      headers: { Cookie },
+    });
+    assert.equal(restore.response.status, 400);
+    assert.match(restore.body.error, /Maximum 50 pads reached/);
+  } finally {
+    await stopServer(server);
+  }
+});

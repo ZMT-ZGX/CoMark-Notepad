@@ -2,6 +2,33 @@
 
 All notable changes to this project are documented in this file. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.7.0] - 2026-12-05
+
+> 为了什么：将前端全面升级为 Google Material Design 3 风格并深度适配 Android 与 iOS 移动设备，同时完成全栈安全与并发缺陷审计加固。MINOR 版本：新增完整移动端体验与安全防御能力，无破坏性协议变更。门禁：集成测试 **170/170**、E2E **28/28**。
+
+### 前端 Google Material Design 3 重置
+
+- **MD3 色彩与表面系统**（[public/style.css](public/style.css)、[public/index.html](public/index.html)）：重构浅色（`#f8f9fa` 画布、`#ffffff` 纸张、Google 蓝 `#1a73e8`）与深色（`#131314` 背景、`#1e1f20` 表面、`#8ab4f8` 主色）设计令牌，支持 `auto` 系统跟随；取消全大写与旧式极简黑白样式，替换为半透明毛玻璃顶栏、胶囊标签页、纸张编辑卡、Google Drive 风格共享文件卡片、MD3 圆角对话框及 Snackbar 风格 Toast。
+- **品牌标识与资源版本**：更新 Google 蓝圆角文档 SVG 品牌标与 Favicon，刷新静态资源缓存参数为 `style.css?v=27` / `app.js?v=23`。
+
+### Android 与 iOS 移动端适配
+
+- **系统集成与安全区**：[index.html](public/index.html) 新增 `theme-color` 与 `mobile-web-app-capable`，[theme.js](public/js/theme.js) 随主题动态切换 `theme-color`（`#f8f9fa` / `#131314`）并安全包裹 `localStorage`；所有顶栏、主内容、横幅、弹窗及 Toast 全面支持 `env(safe-area-inset-*)`。
+- **触控与防误触体验**：移动端 `<textarea>` 与 `<input>` 字号保持 `>= 16px` 防止 iOS Safari 聚焦自动缩放；触屏端 `.file-actions` 始终常显；按钮热区扩大至 `38px–44px` 并开启 `touch-action: manipulation`；标签页禁止长按选词弹窗并将长按防误触延时调整至 `400ms`（[pads.js](public/js/pads.js)）。
+- **软键盘、滚动锁与下载**：[app.js](public/app.js) 监听 `visualViewport.resize` 实时同步 `--vvh` 变量防止软键盘遮挡弹窗与编辑器；[modal-manager.js](public/js/modal-manager.js) 维护 `body.modal-open` 防背景滚动穿透，[gestures.js](public/js/gestures.js) 改用 `hasOpenModal()` 覆盖全部弹窗；[export.js](public/js/export.js) 与 [files.js](public/js/files.js) 兼容 iOS Safari Blob 下载。
+
+### 安全漏洞与缺陷审计修复
+
+- **WebSocket 与加密校验抗崩溃加固（Critical）**：[crypto.ts](src/utils/crypto.ts) 修复 `verifySessionToken()` 仅比对字符串长度导致多字节 Cookie 抛出 `RangeError` 的问题及 `verifyPassword()` 派生长度校验；[ws/index.ts](src/ws/index.ts) 入口前置 `error` 监听并包裹 `try/catch` 防止畸形 URL / 握手帧崩溃服务。
+- **ZIP 炸弹解析器差异防御（Critical）**：[convert-worker.js](convert-worker.js) 新增 `sanitizeArchive()` 严格按受限预算单次解压并重构纯净 ZIP 后再交由解析器处理，拦截未登记在 Central Directory 的隐藏 Local File Header 与零压缩长度伪造条目。
+- **Origin 校验与连接池抗 DoS（High）**：[security.ts](src/middlewares/security.ts) 为 IPv6 私有网段校验加入 `net.isIPv6()` 防止 `fc*`/`fd*` 公网域名绕过；[ws/index.ts](src/ws/index.ts) 将 `reserve()` 延后至同步准入校验之后并即时释放失败握手配额。
+- **权限隔离、资源清理与前端并发修复（Medium / Low）**：
+  - 登出立即关闭对应 WS 连接并在心跳复核已吊销会话与过期解锁令牌（[routes/auth.ts](src/routes/auth.ts)、[ws/index.ts](src/ws/index.ts)）。
+  - `setPassword()` 保留作者当前 WS 连接授权；私有 Pad 事件按权限过滤广播（`broadcastPadEvent`）；回收站恢复校验 `MAX_PADS` 上限（[padService.ts](src/services/padService.ts)、[ws/broadcast.ts](src/ws/broadcast.ts)）。
+  - 上传/转换异常兜底与孤儿文件清理（[fileService.ts](src/services/fileService.ts)、[convertService.ts](src/services/convertService.ts)）；下载接口增加 `Content-Security-Policy: sandbox` 并降级危险脚本/HTML MIME（[routes/files.ts](src/routes/files.ts)）；删除 Pad 清理 `pendingSearchSync`（[db/pads.ts](src/db/pads.ts)）；`parseCookies` 防原型污染（[middlewares/auth.ts](src/middlewares/auth.ts)）。
+  - 前端修复写权限解锁后重连 WS（[write-access.js](public/js/write-access.js)）、`Ctrl/⌘+Shift+F` 搜索框重复监听（[search.js](public/js/search.js)、[shortcuts.js](public/js/shortcuts.js)）、历史预览切 Pad 竞态（[history.js](public/js/history.js)）与卸载保活携带 `baseVersion`（[export.js](public/js/export.js)）。
+- **回归测试补齐**（[tests/convert.test.js](tests/convert.test.js)、[tests/smoke.test.js](tests/smoke.test.js)）：新增 ZIP 解析器差异、多字节 Cookie、IPv6 Origin 域名伪造、畸形 WS URL、设密保活、私有广播隔离、回收站 `MAX_PADS` 上限与下载沙箱响应头等 8 项回归用例。
+
 ## [1.6.0] - 2026-12-05
 
 > 为了什么：紧跟 `microsoft/markitdown` 上游格式修复、压低转换 Worker 内存与冷启动开销、清理仓库历史遗留与失效外链，并重写中英文 GitHub 介绍页。MINOR 版本：增强转换兼容性并精简包结构，无破坏性协议变更。门禁：集成测试 **162/162**、E2E **28/28**。

@@ -276,6 +276,8 @@ export interface CoMarkWebSocket extends WebSocket {
   userId: string | null;
   ipAddress: string;
   isAlive: boolean;
+  // Verified session token from handshake; re-checked on logout and heartbeat.
+  sessionToken: string | null;
   // Unlock token presented at connect time for password-protected pads.
   // Re-validated on every patch so expiry / password-change revokes writes.
   unlockToken: string | null;
@@ -454,7 +456,7 @@ export interface IJSONStore {
 
 export interface Broadcast {
   toPad(padId: number, data: WsMessage, excludeWsId?: string | null): void;
-  toAll(data: WsMessage): void;
+  toAll(data: WsMessage, filter?: (ws: CoMarkWebSocket) => boolean): void;
 }
 
 // ── Services ────────────────────────────────────────────────────────

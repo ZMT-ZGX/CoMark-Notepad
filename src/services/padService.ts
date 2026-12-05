@@ -97,6 +97,15 @@ class PadService {
     return pad.title || derivePadTitle(pad.head ?? pad.text) || null;
   }
 
+  private broadcastPadEvent(pad: { ownerUserId: string | null }, data: any): void {
+    const hasGrantFn = this.store.hasAccessGrant.bind(this.store);
+    this.broadcast.toAll(data, (ws) => {
+      if (!pad.ownerUserId) return true;
+      if (!ws.userId) return false;
+      return ws.userId === pad.ownerUserId || hasGrantFn(pad.ownerUserId, ws.userId);
+    });
+  }
+
   /**
    * Tell the clients when a text write changed a pad's DERIVED title, so the
    * tab labels of collaborators do not go stale. Only unnamed pads are
@@ -117,7 +126,7 @@ class PadService {
       try {
         const latest = this.store.findPadMetaById(padId);
         if (latest && !latest.title && !latest.password) {
-          this.broadcast.toAll({ type: 'pad-updated', pad: this.padMeta(latest) });
+          this.broadcastPadEvent(latest, { type: 'pad-updated', pad: this.padMeta(latest) });
         }
       } catch (err) {
         logger.warn({ err, padId }, 'Failed to notify clients of a title change');
@@ -154,7 +163,7 @@ class PadService {
     // Immediate, unlike the debounced announce of a derived title: the user
     // just asked for this one and should see every tab update at once.
     this.announcedTitles.delete(padId);
-    this.broadcast.toAll({ type: 'pad-updated', pad: this.padMeta(updated) });
+    this.broadcastPadEvent(updated, { type: 'pad-updated', pad: this.padMeta(updated) });
     return { ok: true, title };
   }
 
@@ -530,6 +539,9 @@ class PadService {
     if (this.store.countPads() >= MAX_PADS) {
       throw BadRequestError(`Maximum ${MAX_PADS} pads reached`);
     }
+    if (this.store.listTrashMeta().length >= MAX_PADS * 2) {
+      throw BadRequestError(`Trash limit reached (${MAX_PADS * 2} pads)`);
+    }
     const pad = this.store.createPad({
       ownerUserId: userId || null,
       creatorCode: userId || null,
@@ -538,7 +550,7 @@ class PadService {
     // textVersion 0, so "roll back to the very beginning" always exists and
     // the throttle bookkeeping starts from a known point.
     this.versionService.forceSnapshot(pad, userId || null);
-    this.broadcast.toAll({ type: 'pad-created', pad: this.padMeta(pad) });
+    this.broadcastPadEvent(pad, { type: 'pad-created', pad: this.padMeta(pad) });
     return pad;
   }
 
@@ -580,20 +592,27 @@ class PadService {
     }
 
     let newToken = null;
+    const clients = this.getPadClients ? this.getPadClients(padId) : undefined;
     if (updated.password) {
       newToken = this.createUnlockToken(padId);
-      const clients = this.getPadClients ? this.getPadClients(padId) : undefined;
       if (clients) {
         for (const ws of Array.from(clients) as CoMarkWebSocket[]) {
-          if (excludeWsId && ws.clientId === excludeWsId) continue;
+          if (excludeWsId && ws.clientId === excludeWsId) {
+            ws.unlockToken = newToken;
+            continue;
+          }
           // safeClose, never ws.close (AGENTS.md): a reason over 123 bytes
           // makes `ws` throw synchronously, with no net below it here.
           safeClose(ws, 4403, 'Pad locked');
         }
       }
+    } else if (clients) {
+      for (const ws of Array.from(clients) as CoMarkWebSocket[]) {
+        ws.unlockToken = null;
+      }
     }
 
-    this.broadcast.toAll({ type: 'pad-updated', pad: this.padMeta(updated) });
+    this.broadcastPadEvent(updated, { type: 'pad-updated', pad: this.padMeta(updated) });
     return { ok: true, hasPassword: !!updated.password, token: newToken };
   }
 
@@ -632,7 +651,7 @@ class PadService {
       if (entry.padId === padId) this.unlockTokens.delete(token);
     }
 
-    this.broadcast.toAll({ type: 'pad-deleted', padId });
+    this.broadcastPadEvent(pad, { type: 'pad-deleted', padId });
     return { ok: true, trashed: true };
   }
 
@@ -760,9 +779,12 @@ class PadService {
     if (meta.deletedAt == null) {
       throw new AppError('Pad is not in the trash', 409, 'not-in-trash');
     }
+    if (this.store.countPads() >= MAX_PADS) {
+      throw BadRequestError(`Maximum ${MAX_PADS} pads reached`);
+    }
     const restored = this.store.restorePad(padId);
     if (!restored) throw new AppError('Pad is not in the trash', 409, 'not-in-trash');
-    this.broadcast.toAll({ type: 'pad-restored', pad: this.padMeta(restored) });
+    this.broadcastPadEvent(restored, { type: 'pad-restored', pad: this.padMeta(restored) });
     return { ok: true, pad: this.padMeta(restored) };
   }
 
@@ -798,7 +820,7 @@ class PadService {
       throw new AppError('Pad is not in the trash', 409, 'not-in-trash');
     }
     const deletedFiles = await this.purgePadPhysically(padId);
-    this.broadcast.toAll({ type: 'pad-deleted', padId });
+    this.broadcastPadEvent(meta, { type: 'pad-deleted', padId });
     return { ok: true, deletedFiles };
   }
 

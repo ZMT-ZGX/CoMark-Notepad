@@ -150,8 +150,11 @@ function createFileElement(file) {
       const a = document.createElement('a');
       a.href = url;
       a.download = file.originalName;
+      a.style.display = 'none';
+      document.body.appendChild(a);
       a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
     } catch (e) {
       showToast(e.message || '下载失败');
     }
@@ -178,9 +181,11 @@ function createFileElement(file) {
         const data = await convertFileApi(file.id, file.padId);
         removeLocalFile(file.id);
         upsertLocalFile(data);
-        removeFileFromList(file.id);
-        addFileToList(data, true);
-        updateFilesEmpty();
+        if ((file.padId || state.currentPadId) === state.currentPadId) {
+          removeFileFromList(file.id);
+          addFileToList(data, true);
+          updateFilesEmpty();
+        }
         showToast(`已转换 ${data.originalName}`);
         convertBtn.classList.remove('loading');
         convertBtn.classList.add('success');
@@ -540,7 +545,7 @@ async function uploadFile(file, shouldConvert = false, onProgress) {
     showToast(`已上传 ${file.name}`, 'success');
 
     if (shouldConvert && isConvertible(uploadedFile.originalName) && uploadedFile.size <= state.convertCapabilities.maxBytes) {
-      const convertBtn = document.querySelector(`#files-list [data-id="${uploadedFile.id}"] .convert`);
+      const convertBtn = document.querySelector(`#files-list [data-id="${CSS.escape(uploadedFile.id)}"] .convert`);
       if (convertBtn) {
         convertBtn.disabled = true;
         convertBtn.title = '正在转换';
@@ -550,9 +555,11 @@ async function uploadFile(file, shouldConvert = false, onProgress) {
         const data = await convertFileApi(uploadedFile.id, padId);
         removeLocalFile(uploadedFile.id);
         upsertLocalFile(data);
-        removeFileFromList(uploadedFile.id);
-        addFileToList(data, true);
-        updateFilesEmpty();
+        if (padId === state.currentPadId) {
+          removeFileFromList(uploadedFile.id);
+          addFileToList(data, true);
+          updateFilesEmpty();
+        }
         showToast(`已转换 ${data.originalName}`);
         if (convertBtn) {
           convertBtn.classList.remove('loading');

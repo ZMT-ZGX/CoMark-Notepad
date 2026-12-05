@@ -75,6 +75,7 @@ export function openModal(idOrEl) {
   // Depth-based inline z-index makes stack order the only ordering.
   modal.style.zIndex = String(500 + openStack.length);
   openStack.push(modal);
+  document.body.classList.add('modal-open');
 }
 
 export function closeModal(idOrEl) {
@@ -84,6 +85,7 @@ export function closeModal(idOrEl) {
   modal.style.zIndex = '';
   const at = openStack.indexOf(modal);
   if (at !== -1) openStack.splice(at, 1);
+  if (openStack.length === 0) document.body.classList.remove('modal-open');
   // Return focus to whatever opened the modal so keyboard users don't get lost.
   const trigger = modal._triggerEl;
   modal._triggerEl = null;
@@ -101,6 +103,10 @@ export function closeAllModals() {
 export function isModalOpen(id) {
   const modal = resolve(id);
   return !!modal && !modal.hidden;
+}
+
+export function hasOpenModal() {
+  return openStack.length > 0;
 }
 
 /**

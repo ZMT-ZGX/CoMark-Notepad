@@ -4,7 +4,8 @@
  * Handles Markdown file download and beforeunload flush.
  */
 
-import { state, $, getPadToken, padAuthHeaders, showToast, findPad } from './core.js';
+import { state, $, getPadToken, getPadSync, padAuthHeaders, showToast, findPad } from './core.js';
+import { isReadOnly } from './write-access.js';
 
 const textarea = () => $('#text-input');
 
@@ -22,8 +23,11 @@ export function exportMarkdown() {
   const title = findPad(state.currentPadId)?.title;
   const filename = title?.replace(/[<>:"/\\|?*]/g, '_').replace(/[. ]+$/, '');
   a.download = `${filename || `pad-${state.currentPadId}`}.md`;
+  a.style.display = 'none';
+  document.body.appendChild(a);
   a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
   showToast('已导出', 'success');
 }
 
@@ -40,7 +44,13 @@ export function initBeforeUnload() {
     // Narrow window only: debounce still pending when the tab closes.
     // Main sync is WS; this is a best-effort tail flush.
     const padId = state.currentPadId;
-    const payload = JSON.stringify({ text: textarea().value, _wsId: state.wsId });
+    if (isReadOnly() || !findPad(padId)) return;
+    const sync = getPadSync(padId);
+    const payload = JSON.stringify({
+      text: textarea().value,
+      _wsId: state.wsId,
+      baseVersion: sync.textVersion,
+    });
     const bodyBlob = new Blob([payload], { type: 'application/json' });
     if (bodyBlob.size > UNLOAD_BODY_MAX) return;
 

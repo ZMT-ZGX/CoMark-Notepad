@@ -542,15 +542,14 @@ function localDataStart(buf, offset) {
 }
 
 /**
- * Stream-inflate raw deflate data and count the output, discarding chunks.
- * Resolves with the real decompressed byte count; rejects with a
- * CONVERSION_INPUT_ERROR the moment output crosses `cap` — nothing is
- * materialized, so memory stays bounded regardless of what the entry
- * declared.
+ * Stream-inflate raw deflate data under a hard output ceiling and return the
+ * inflated Buffer. Rejects with CONVERSION_INPUT_ERROR the moment real output
+ * crosses `cap` so memory stays strictly bounded.
  */
-function inflateRawCount(raw, cap) {
+function inflateRawBounded(raw, cap) {
   return new Promise((resolve, reject) => {
     let total = 0;
+    const chunks = [];
     let settled = false;
     const inflate = zlib.createInflateRaw();
     inflate.on('data', (chunk) => {
@@ -558,30 +557,39 @@ function inflateRawCount(raw, cap) {
       total += chunk.length;
       if (total > cap) {
         settled = true;
+        chunks.length = 0;
         inflate.destroy();
         reject(
           conversionInputError(`archive entry decompresses beyond ${cap} bytes`)
         );
+        return;
       }
+      chunks.push(chunk);
     });
     inflate.on('end', () => {
       if (settled) return;
       settled = true;
-      resolve(total);
+      resolve(Buffer.concat(chunks, total));
     });
     inflate.on('error', (err) => {
       if (settled) return;
       settled = true;
+      chunks.length = 0;
       reject(conversionInputError(`corrupt archive data: ${err.message}`));
     });
     inflate.end(raw);
   });
 }
 
-async function assertSafeArchive(buffer, label) {
+/**
+ * Validate every ZIP entry against size/ratio caps, inflate once under strict
+ * bounds, and rebuild a canonical clean ZIP buffer without hidden local headers
+ * or mismatched data descriptors that streaming unzippers might trust blindly.
+ */
+async function sanitizeArchive(buffer, label) {
+  const AdmZip = getAdmZip();
   let zip;
   try {
-    const AdmZip = getAdmZip();
     zip = new AdmZip(buffer);
   } catch {
     throw conversionInputError(`${label}: not a readable ZIP archive`);
@@ -591,58 +599,79 @@ async function assertSafeArchive(buffer, label) {
   if (entries.length > MAX_ARCHIVE_ENTRIES) {
     throw conversionInputError(`${label}: too many archive entries (${entries.length})`);
   }
+
+  const cleanZip = new AdmZip();
+  const entriesMap = new Map();
   let total = 0;
+
   for (const e of entries) {
     const declared = Number(e.header && e.header.size) || 0;
     const compressed = Number(e.header && e.header.compressedSize) || 0;
 
-    // Layer 1 — declared sizes (cheap, no decompression).
     if (declared > MAX_ENTRY_UNCOMPRESSED_BYTES) {
       throw conversionInputError(`${label}: entry declares ${declared} uncompressed bytes`);
     }
     if (declared && compressed && declared / compressed > MAX_ENTRY_COMPRESSION_RATIO) {
       throw conversionInputError(`${label}: entry has an implausible compression ratio`);
     }
-    if (e.header.encrypted) {
+    if (e.header && e.header.encrypted) {
       throw conversionInputError(`${label}: encrypted archive entries are not supported`);
     }
+    if (e.isDirectory) continue;
 
-    // Layer 2 — measure the real size; declarations can lie.
-    if (!compressed) continue; // directory or empty entry
-    const start = localDataStart(buf, Number(e.header.offset));
-    if (start == null) {
-      throw conversionInputError(`${label}: corrupt local file header`);
-    }
-    const raw = buf.subarray(start, start + compressed);
-    const method = Number(e.header.method);
-    let real;
-    if (method === METHOD_STORED) {
-      real = raw.length;
-    } else if (method === METHOD_DEFLATE) {
-      real = await inflateRawCount(raw, MAX_ENTRY_UNCOMPRESSED_BYTES);
+    let data;
+    if (!compressed) {
+      if (declared > 0) {
+        throw conversionInputError(`${label}: entry declares bytes with zero compressed length`);
+      }
+      data = Buffer.alloc(0);
     } else {
-      throw conversionInputError(`${label}: unsupported compression method ${method}`);
+      const start = localDataStart(buf, Number(e.header.offset));
+      if (start == null || start + compressed > buf.length) {
+        throw conversionInputError(`${label}: corrupt local file header`);
+      }
+      const raw = buf.subarray(start, start + compressed);
+      const method = Number(e.header.method);
+      const remaining = MAX_TOTAL_UNCOMPRESSED_BYTES - total;
+      const entryCap = Math.min(MAX_ENTRY_UNCOMPRESSED_BYTES, remaining);
+      if (method === METHOD_STORED) {
+        if (raw.length > entryCap) {
+          throw conversionInputError(
+            `${label}: archive decompresses beyond ${MAX_TOTAL_UNCOMPRESSED_BYTES} bytes in total`
+          );
+        }
+        data = Buffer.from(raw);
+      } else if (method === METHOD_DEFLATE) {
+        data = await inflateRawBounded(raw, entryCap);
+      } else {
+        throw conversionInputError(`${label}: unsupported compression method ${method}`);
+      }
     }
-    total += real;
+
+    total += data.length;
     if (total > MAX_TOTAL_UNCOMPRESSED_BYTES) {
       throw conversionInputError(
         `${label}: archive decompresses beyond ${MAX_TOTAL_UNCOMPRESSED_BYTES} bytes in total`
       );
     }
+    cleanZip.addFile(e.entryName, data);
+    entriesMap.set(e.entryName, data);
   }
+
+  return { cleanBuffer: cleanZip.toBuffer(), entriesMap };
 }
 
 async function convertDocx(buffer) {
-  await assertSafeArchive(buffer, 'DOCX');
+  const { cleanBuffer } = await sanitizeArchive(buffer, 'DOCX');
   const mammoth = getMammoth();
-  const result = await mammoth.convertToHtml({ buffer });
+  const result = await mammoth.convertToHtml({ buffer: cleanBuffer });
   return htmlToMarkdown(result.value);
 }
 
 async function convertXlsx(buffer) {
-  await assertSafeArchive(buffer, 'XLSX');
+  const { cleanBuffer } = await sanitizeArchive(buffer, 'XLSX');
   const readExcelFile = getReadExcelFile();
-  const sheetsResult = await readExcelFile(buffer, { sheet: 'all' });
+  const sheetsResult = await readExcelFile(cleanBuffer, { sheet: 'all' });
   return sheetsResult
     .map(({ sheet, data }) => {
       const table = rowsToMarkdownTable(data || []);
@@ -653,17 +682,14 @@ async function convertXlsx(buffer) {
 }
 
 async function convertPptx(buffer) {
-  await assertSafeArchive(buffer, 'PPTX');
-  const AdmZip = getAdmZip();
-  const zip = new AdmZip(buffer);
-  const entries = zip.getEntries();
+  const { entriesMap } = await sanitizeArchive(buffer, 'PPTX');
 
   // Collect and sort slide entries
-  const slideEntries = entries
-    .filter(e => e.entryName.match(/^ppt\/slides\/slide\d+\.xml$/i))
-    .sort((a, b) => {
-      const numA = parseInt(a.entryName.match(/slide(\d+)\.xml$/i)?.[1] || '0', 10);
-      const numB = parseInt(b.entryName.match(/slide(\d+)\.xml$/i)?.[1] || '0', 10);
+  const slideEntries = Array.from(entriesMap.entries())
+    .filter(([name]) => /^ppt\/slides\/slide\d+\.xml$/i.test(name))
+    .sort(([a], [b]) => {
+      const numA = parseInt(a.match(/slide(\d+)\.xml$/i)?.[1] || '0', 10);
+      const numB = parseInt(b.match(/slide(\d+)\.xml$/i)?.[1] || '0', 10);
       return numA - numB;
     });
 
@@ -673,9 +699,9 @@ async function convertPptx(buffer) {
 
   const slides = [];
 
-  for (const entry of slideEntries) {
-    const xml = zip.readAsText(entry);
-    const slideNum = entry.entryName.match(/slide(\d+)\.xml$/i)?.[1] || '?';
+  for (const [entryName, data] of slideEntries) {
+    const xml = data.toString('utf8');
+    const slideNum = entryName.match(/slide(\d+)\.xml$/i)?.[1] || '?';
     const slide = { num: slideNum, title: '', tables: [], texts: [] };
 
     // 1) Extract tables from <a:tbl>
@@ -715,11 +741,9 @@ async function convertPptx(buffer) {
 
   // 4) Extract notes from notesSlide files
   for (const slide of slides) {
-    const notesEntry = entries.find(
-      e => e.entryName === `ppt/notesSlides/notesSlide${slide.num}.xml`
-    );
-    if (notesEntry) {
-      const nxml = zip.readAsText(notesEntry);
+    const notesData = entriesMap.get(`ppt/notesSlides/notesSlide${slide.num}.xml`);
+    if (notesData) {
+      const nxml = notesData.toString('utf8');
       const texts = [];
       const spRe = /<p:sp[\s>][\s\S]*?<\/p:sp>/g;
       let sp;

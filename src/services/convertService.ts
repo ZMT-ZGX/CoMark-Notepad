@@ -142,8 +142,14 @@ class ConvertService {
         throw BadRequestError('Conversion failed');
       }
 
+      // Re-validate source file & target pad after async worker (TOCTOU guard).
+      const latestFile = this.store.findFileById(fileId);
+      if (!latestFile) throw NotFoundError('File not found');
+      const latestPad = this.store.findPadById(latestFile.padId);
+      if (!latestPad) throw NotFoundError('Pad not found');
+
       const mdId = generateId();
-      const rawBase = path.basename(file.originalName, path.extname(file.originalName));
+      const rawBase = path.basename(latestFile.originalName, path.extname(latestFile.originalName));
       const safeBaseName = rawBase.replace(/[^a-zA-Z0-9._-]/g, '_') || 'file';
       const safeMdName = `${safeBaseName}.md`;
       const mdDiskName = `${mdId}_${safeMdName}`;
@@ -155,12 +161,7 @@ class ConvertService {
       // rejected conversion leaves neither an orphan md file nor a changed
       // source.
       const mdSize = Buffer.byteLength(markdown, 'utf8');
-      const quotaOwner = resolveFileOwner(userId, pad);
-      // Reserved in the same synchronous block as the checks below, for the
-      // same reason as the upload path: the write and the row insert are
-      // separated by `await writeFile`, so without this every overlapping
-      // conversion reads the same committed total. Conversion mints a brand
-      // new row, so an unshared counter here would make it a quota bypass.
+      const quotaOwner = resolveFileOwner(userId, latestPad);
       const releaseQuota = storageQuota.reserve(mdSize, quotaOwner);
       try {
         if (storageQuota.used(this.store.sumFileBytes()) > MAX_STORAGE_BYTES) {
@@ -183,11 +184,16 @@ class ConvertService {
           size: mdSize,
           mimeType: 'text/markdown',
           createdAt: Date.now(),
-          ownerUserId: pad.ownerUserId || userId || null,
-          padId: file.padId,
+          ownerUserId: latestPad.ownerUserId || userId || null,
+          padId: latestFile.padId,
         };
 
-        this.store.createFile(mdFile);
+        try {
+          this.store.createFile(mdFile);
+        } catch (err) {
+          await safeUnlink(mdDiskPath);
+          throw err;
+        }
         // The row accounts for its own bytes from here on, and releasing
         // before any await keeps the accounting exact.
         releaseQuota();

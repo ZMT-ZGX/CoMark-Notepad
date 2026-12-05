@@ -6,7 +6,7 @@ const users = require('../db/users');
 const { ADMIN_TOKEN } = require('../config');
 
 function parseCookies(cookieHeader: string | undefined): Record<string, string> {
-  const result: Record<string, string> = {};
+  const result: Record<string, string> = Object.create(null);
   if (!cookieHeader) return result;
   for (const pair of cookieHeader.split(';')) {
     const idx = pair.indexOf('=');

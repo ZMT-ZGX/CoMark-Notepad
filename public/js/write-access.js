@@ -21,7 +21,11 @@ import {
 } from './server.js';
 
 // --- State: values only — every mutation goes through a core.js setter ---
-state.setAdminToken(sessionStorage.getItem('admin-token'));
+try {
+  state.setAdminToken(sessionStorage.getItem('admin-token'));
+} catch {
+  state.setAdminToken(null);
+}
 
 const textarea = () => $('#text-input');
 
@@ -121,8 +125,12 @@ async function submitPassphrase() {
     applyReadOnlyMode();
     hidePassphraseModal();
     showToast('已解锁编辑权限');
-    // Re-send any edits queued while read-only.
-    import('./text-sync.js').then((m) => m.flushPatchQueue?.());
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      import('./ws.js').then((m) => m.connectWS?.());
+    } else {
+      // Re-send any edits queued while read-only.
+      import('./text-sync.js').then((m) => m.flushPatchQueue?.());
+    }
   } catch (e) {
     if (err) {
       err.textContent = e.code === 'INVALID_PASSPHRASE' ? '口令错误' : e.message;
@@ -251,8 +259,10 @@ async function saveAdminToken() {
   if (!input) return;
   const token = input.value.trim();
   state.setAdminToken(token);
-  if (token) sessionStorage.setItem('admin-token', token);
-  else sessionStorage.removeItem('admin-token');
+  try {
+    if (token) sessionStorage.setItem('admin-token', token);
+    else sessionStorage.removeItem('admin-token');
+  } catch {}
   await renderMembersList();
 }
 

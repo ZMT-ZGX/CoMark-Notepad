@@ -530,3 +530,110 @@ test('capabilities API returns conversion info', async () => {
     fs.rmSync(server.dataDir, { recursive: true, force: true });
   }
 });
+
+// ── ZIP Bomb / Parser-Differential Hardening ────────────────────────────────
+
+function createMinimalXlsx() {
+  const zip = new AdmZip();
+  zip.addFile('[Content_Types].xml', Buffer.from(
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+    '<Default Extension="xml" ContentType="application/xml"/>' +
+    '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+    '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.worksheet+xml"/>' +
+    '</Types>'
+  ));
+  zip.addFile('_rels/.rels', Buffer.from(
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+    '</Relationships>'
+  ));
+  zip.addFile('xl/workbook.xml', Buffer.from(
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+    '<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>' +
+    '</workbook>'
+  ));
+  zip.addFile('xl/_rels/workbook.xml.rels', Buffer.from(
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
+    '</Relationships>'
+  ));
+  zip.addFile('xl/worksheets/sheet1.xml', Buffer.from(
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+    '<sheetData>' +
+    '<row r="1"><c r="A1" t="inlineStr"><is><t>ColA</t></is></c><c r="B1" t="inlineStr"><is><t>ColB</t></is></c></row>' +
+    '<row r="2"><c r="A2" t="inlineStr"><is><t>ok</t></is></c><c r="B2"><v>42</v></c></row>' +
+    '</sheetData>' +
+    '</worksheet>'
+  ));
+  return zip.toBuffer();
+}
+
+test('XLSX: sanitizeArchive strips unindexed hidden local file header claiming 2GB', async () => {
+  const cleanBuf = createMinimalXlsx();
+  // Build an unindexed local file header claiming 0x7fffffff uncompressed bytes.
+  const fakeName = Buffer.from('xl/worksheets/sheet_bomb.xml', 'utf8');
+  const fakeData = Buffer.from('<bad/>', 'utf8');
+  const fakeLfh = Buffer.alloc(30 + fakeName.length + fakeData.length);
+  fakeLfh.writeUInt32LE(0x04034b50, 0);
+  fakeLfh.writeUInt16LE(20, 4);
+  fakeLfh.writeUInt16LE(0, 6);
+  fakeLfh.writeUInt16LE(0, 8); // stored
+  fakeLfh.writeUInt32LE(0, 14);
+  fakeLfh.writeUInt32LE(fakeData.length, 18); // compressedSize
+  fakeLfh.writeUInt32LE(0x7fffffff, 22); // forged 2GB uncompressedSize
+  fakeLfh.writeUInt16LE(fakeName.length, 26);
+  fakeLfh.writeUInt16LE(0, 28);
+  fakeName.copy(fakeLfh, 30);
+  fakeData.copy(fakeLfh, 30 + fakeName.length);
+
+  // Shift central directory offsets & EOCD CD offset by fakeLfh.length so adm-zip reads cleanly.
+  const combined = Buffer.concat([fakeLfh, cleanBuf]);
+  const eocdOff = combined.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  assert.ok(eocdOff > 0);
+  const cdOffset = combined.readUInt32LE(eocdOff + 16) + fakeLfh.length;
+  combined.writeUInt32LE(cdOffset, eocdOff + 16);
+  let ptr = cdOffset;
+  const cdCount = combined.readUInt16LE(eocdOff + 10);
+  for (let i = 0; i < cdCount; i++) {
+    assert.equal(combined.readUInt32LE(ptr), 0x02014b50);
+    const lfhOff = combined.readUInt32LE(ptr + 42);
+    combined.writeUInt32LE(lfhOff + fakeLfh.length, ptr + 42);
+    const nLen = combined.readUInt16LE(ptr + 28);
+    const xLen = combined.readUInt16LE(ptr + 30);
+    const cLen = combined.readUInt16LE(ptr + 32);
+    ptr += 46 + nLen + xLen + cLen;
+  }
+
+  const md = await runWorker({
+    buffer: combined,
+    ext: '.xlsx',
+    mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    originalName: 'polyglot.xlsx',
+  });
+  assert.match(md, /\| ColA \| ColB \|/);
+  assert.match(md, /\| ok \| 42 \|/);
+});
+
+test('XLSX: rejects archive claiming zero compressedSize with non-zero uncompressedSize', async () => {
+  const buf = Buffer.from(createMinimalXlsx());
+  const eocdOff = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  const cdOffset = buf.readUInt32LE(eocdOff + 16);
+  buf.writeUInt32LE(0, cdOffset + 20); // compressedSize = 0
+  buf.writeUInt32LE(1024, cdOffset + 24); // uncompressedSize = 1024
+
+  await assert.rejects(
+    () => runWorker({
+      buffer: buf,
+      ext: '.xlsx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      originalName: 'forged-cd.xlsx',
+    }),
+    (err) => err && /entry declares bytes with zero compressed length/.test(err.message)
+  );
+});

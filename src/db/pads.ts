@@ -250,6 +250,7 @@ function updateTitle(id: number, title: string | null): Pad | null {
 }
 
 function remove(id: number): void {
+  pendingSearchSync.delete(id);
   bodyCache.delete(id);
   sqlite.prepareCached('DELETE FROM pads WHERE id = ?').run(id);
 }
@@ -274,6 +275,7 @@ function softDeletePad(id: number, deletedAt: number): boolean {
   const ok = run();
   // A trashed pad must vanish from every cache-backed read too; the entry is
   // rebuilt from scratch if the pad is ever restored.
+  pendingSearchSync.delete(id);
   bodyCache.delete(id);
   return ok;
 }

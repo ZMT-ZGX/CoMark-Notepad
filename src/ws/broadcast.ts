@@ -38,13 +38,13 @@ function toPad(padId: number, data: any, excludeWsId?: string | null): void {
   }
 }
 
-function toAll(data: any): void {
+function toAll(data: any, filter?: (ws: CoMarkWebSocket) => boolean): void {
   const msg = encodeFrame(data);
   const allClients: CoMarkWebSocket[] = [];
   // Collect all active clients first (snapshot), to avoid mutation during iteration
   connections.forEach((ws: CoMarkWebSocket) => {
     if (ws.readyState === 1) {
-      allClients.push(ws);
+      if (!filter || filter(ws)) allClients.push(ws);
     } else {
       connections.remove(ws);
     }

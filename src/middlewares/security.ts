@@ -1,5 +1,6 @@
 'use strict';
 
+const net = require('net');
 // Only truthy when the operator explicitly set this env var (not the localhost default)
 const EXPLICIT_PUBLIC_ORIGIN = process.env.PUBLIC_ORIGIN || null;
 
@@ -21,7 +22,12 @@ function isPrivateIp(hostname: string): boolean {
   // either c or d. The original regex only matched fc00::/8, silently rejecting
   // the actually-assigned fd00::/8 range used by most LANs (CSRF 403 + WS 4400).
   // Brackets around the literal address (e.g. [fd00::1]) are already stripped above.
-  if (/^f[cd][0-9a-f]/i.test(hostname) || /^fe80:/i.test(hostname)) return true;
+  if (
+    net.isIPv6(hostname) &&
+    (/^f[cd][0-9a-f]{2}:/i.test(hostname) || /^fe[89ab][0-9a-f]:/i.test(hostname))
+  ) {
+    return true;
+  }
   return false;
 }
 

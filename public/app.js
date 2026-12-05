@@ -25,14 +25,24 @@ import { initPreview } from './js/preview.js';
 import { initHistory } from './js/history.js';
 import { initRouter, applyRoute } from './js/router.js';
 
-// --- Mobile detection ---
+// --- Mobile & visual viewport detection ---
 function updateMobileClass() {
   document.documentElement.classList.toggle('is-mobile', window.innerWidth <= 600);
 }
+function syncVisualViewport() {
+  const height = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+  document.documentElement.style.setProperty('--vvh', `${Math.round(height)}px`);
+}
 updateMobileClass();
+syncVisualViewport();
+
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', syncVisualViewport);
+}
 
 let resizeTimer;
 window.addEventListener('resize', () => {
+  syncVisualViewport();
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
     updateMobileClass();

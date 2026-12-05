@@ -108,7 +108,7 @@ export function renderPadTabs() {
     btn.addEventListener('touchend', () => {
       clearTimeout(longPressTimer);
       if (state.longPressed) {
-        setTimeout(() => { state.longPressed = false; }, 100);
+        setTimeout(() => { state.longPressed = false; }, 400);
       }
     });
     btn.addEventListener('touchmove', () => {

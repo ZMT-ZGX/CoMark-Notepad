@@ -222,125 +222,123 @@ class FileService {
     busboy.on('error', () => fail(400, 'Invalid multipart form data'));
 
     busboy.on('finish', async () => {
-      busboyFinished = true;
-      if (finished || aborted) return;
-      if (uploadAccessDenied) {
-        finished = true;
-        if (!res.headersSent) res.status(403).json({ error: 'Access denied' });
-        return;
-      }
-      if (!fileSeen || !fileInfo) return fail(400, 'file required');
-      if (fileLimitReached) return fail(413, `File too large (max ${formatBytes(MAX_FILE_BYTES)})`);
-
       try {
-        await fileWritePromise;
-      } catch (err) {
+        busboyFinished = true;
         if (finished || aborted) return;
+        if (uploadAccessDenied) {
+          finished = true;
+          if (!res.headersSent) res.status(403).json({ error: 'Access denied' });
+          return;
+        }
+        if (!fileSeen || !fileInfo) return fail(400, 'file required');
         if (fileLimitReached)
           return fail(413, `File too large (max ${formatBytes(MAX_FILE_BYTES)})`);
-        logger.error({ err }, 'Failed to save upload');
-        return fail(500, 'Failed to save upload');
-      }
 
-      if (finished || aborted) return;
-
-      // Resolve + authorize BEFORE promoting the temp file.
-      //
-      // Ordering is a security property, not a style choice. Once renamed, the
-      // bytes sit on disk with no `files` row, and TTL cleanup only walks that
-      // table — so any rejection after the rename leaves a file nothing will
-      // ever collect. An unauthenticated client could then fill the disk
-      // (100MB per request, 20 uploads / 15min per IP) by uploading to a pad id
-      // that does not exist, or to a pad it cannot access.
-      //
-      // This must also run after busboy has finished: the `padId` field may
-      // arrive *after* the file part, so the early check in the `file` handler
-      // is best-effort only and this one is authoritative.
-      const targetPadId = padIdField || this.store.findAllPadMeta()[0]?.id || 1;
-      const targetPad = this.store.findPadById(targetPadId);
-      if (!targetPad) return fail(404, 'Pad not found');
-
-      // Authoritative access check
-      if (!this.canAccessPad(req.userId, targetPad)) return fail(403, 'Access denied');
-
-      // Pad lock check — header only (query tokens land in access / proxy logs).
-      // Use shared extractPadTokens so comma-separated multi-token headers work.
-      if (
-        targetPad.password &&
-        (!this.padService ||
-          !hasValidUnlockToken(this.padService, extractPadTokens(req), targetPad.id))
-      ) {
-        return fail(403, 'Pad locked');
-      }
-
-      // ── Storage quota ────────────────────────────────────────────
-      // Checked before the rename so a rejected upload leaves nothing on
-      // disk: `fail()` runs cleanupPartialFile(). Without this an account
-      // could upload 100MB files until the disk filled.
-      //
-      // The bytes are reserved here, in the same synchronous block as the
-      // check and before the first `await` below — see reserveStorageQuota.
-      const incomingSize = fileInfo ? fileInfo.size : 0;
-      const quotaOwner = resolveFileOwner(req.userId, targetPad);
-      const releaseQuota = storageQuota.reserve(incomingSize, quotaOwner);
-      try {
-        const usedTotal = storageQuota.used(this.store.sumFileBytes());
-        if (usedTotal > MAX_STORAGE_BYTES) {
-          logger.warn('upload rejected: instance storage quota exceeded', {
-            used: usedTotal,
-            incomingSize,
-            limit: MAX_STORAGE_BYTES,
-          });
-          return fail(413, 'Storage quota exceeded');
-        }
-        if (quotaOwner) {
-          const usedByUser = storageQuota.usedBy(this.store.sumFileBytes(quotaOwner), quotaOwner);
-          if (usedByUser > MAX_STORAGE_BYTES_PER_USER) {
-            logger.warn('upload rejected: per-account storage quota exceeded', {
-              ownerUserId: quotaOwner,
-              used: usedByUser,
-              incomingSize,
-              limit: MAX_STORAGE_BYTES_PER_USER,
-            });
-            return fail(413, 'Storage quota exceeded for this account');
-          }
-        }
-
-        // Promote the completed `.part` file to its final name. After this
-        // point the file is immutable content, so a reader that wins the race
-        // sees the whole file or none of it — never a partial body.
-        if (!partPath || !filePath) return fail(500, 'Upload target missing');
         try {
-          await fs.promises.rename(partPath, filePath);
-          partPath = null;
+          await fileWritePromise;
         } catch (err) {
-          logger.error({ err }, 'Failed to finalize upload');
+          if (finished || aborted) return;
+          if (fileLimitReached)
+            return fail(413, `File too large (max ${formatBytes(MAX_FILE_BYTES)})`);
+          logger.error({ err }, 'Failed to save upload');
           return fail(500, 'Failed to save upload');
         }
 
         if (finished || aborted) return;
 
-        if (!fileInfo) return fail(500, 'File info missing');
-        const finalInfo = fileInfo as import('../types').FileInfo;
-        finalInfo.ownerUserId = resolveFileOwner(req.userId, targetPad);
-        finalInfo.padId = targetPadId;
+        // Resolve + authorize BEFORE promoting the temp file.
+        //
+        // Ordering is a security property, not a style choice. Once renamed, the
+        // bytes sit on disk with no `files` row, and TTL cleanup only walks that
+        // table — so any rejection after the rename leaves a file nothing will
+        // ever collect. An unauthenticated client could then fill the disk
+        // (100MB per request, 20 uploads / 15min per IP) by uploading to a pad id
+        // that does not exist, or to a pad it cannot access.
+        //
+        // This must also run after busboy has finished: the `padId` field may
+        // arrive *after* the file part, so the early check in the `file` handler
+        // is best-effort only and this one is authoritative.
+        const targetPadId = padIdField || this.store.findAllPadMeta()[0]?.id || 1;
+        const targetPad = this.store.findPadById(targetPadId);
+        if (!targetPad) return fail(404, 'Pad not found');
 
-        committed = true;
-        this.store.createFile(finalInfo);
-        // The row is in the table, so it accounts for its own bytes from here
-        // on. Releasing before any await keeps the accounting exact — a
-        // concurrent upload sees either the reservation or the row, never both.
-        releaseQuota();
-        this.broadcast.toPad(
-          finalInfo.padId,
-          { type: 'file-added', padId: finalInfo.padId, file: finalInfo },
-          excludeWsId
-        );
-        finished = true;
-        if (!res.headersSent) res.json(finalInfo);
-      } finally {
-        // Idempotent: a no-op once the upload committed above.
-        releaseQuota();
+        // Authoritative access check
+        if (!this.canAccessPad(req.userId, targetPad)) return fail(403, 'Access denied');
+
+        // Pad lock check — header only (query tokens land in access / proxy logs).
+        // Use shared extractPadTokens so comma-separated multi-token headers work.
+        if (
+          targetPad.password &&
+          (!this.padService ||
+            !hasValidUnlockToken(this.padService, extractPadTokens(req), targetPad.id))
+        ) {
+          return fail(403, 'Pad locked');
+        }
+
+        // ── Storage quota ────────────────────────────────────────────
+        const incomingSize = fileInfo ? fileInfo.size : 0;
+        const quotaOwner = resolveFileOwner(req.userId, targetPad);
+        const releaseQuota = storageQuota.reserve(incomingSize, quotaOwner);
+        try {
+          const usedTotal = storageQuota.used(this.store.sumFileBytes());
+          if (usedTotal > MAX_STORAGE_BYTES) {
+            logger.warn('upload rejected: instance storage quota exceeded', {
+              used: usedTotal,
+              incomingSize,
+              limit: MAX_STORAGE_BYTES,
+            });
+            return fail(413, 'Storage quota exceeded');
+          }
+          if (quotaOwner) {
+            const usedByUser = storageQuota.usedBy(this.store.sumFileBytes(quotaOwner), quotaOwner);
+            if (usedByUser > MAX_STORAGE_BYTES_PER_USER) {
+              logger.warn('upload rejected: per-account storage quota exceeded', {
+                ownerUserId: quotaOwner,
+                used: usedByUser,
+                incomingSize,
+                limit: MAX_STORAGE_BYTES_PER_USER,
+              });
+              return fail(413, 'Storage quota exceeded for this account');
+            }
+          }
+
+          // Promote the completed `.part` file to its final name.
+          if (!partPath || !filePath) return fail(500, 'Upload target missing');
+          try {
+            await fs.promises.rename(partPath, filePath);
+            partPath = null;
+          } catch (err) {
+            logger.error({ err }, 'Failed to finalize upload');
+            return fail(500, 'Failed to save upload');
+          }
+
+          if (finished || aborted) return cleanupPartialFile();
+
+          if (!fileInfo) return fail(500, 'File info missing');
+          const finalInfo = fileInfo as import('../types').FileInfo;
+          finalInfo.ownerUserId = resolveFileOwner(req.userId, targetPad);
+          finalInfo.padId = targetPadId;
+
+          this.store.createFile(finalInfo);
+          committed = true;
+          // The row is in the table, so it accounts for its own bytes from here
+          // on. Releasing before any await keeps the accounting exact — a
+          // concurrent upload sees either the reservation or the row, never both.
+          releaseQuota();
+          this.broadcast.toPad(
+            finalInfo.padId,
+            { type: 'file-added', padId: finalInfo.padId, file: finalInfo },
+            excludeWsId
+          );
+          finished = true;
+          if (!res.headersSent) res.json(finalInfo);
+        } finally {
+          // Idempotent: a no-op once the upload committed above.
+          releaseQuota();
+        }
+      } catch (err) {
+        logger.error({ err }, 'Upload finalize failed');
+        fail(500, 'Failed to save upload');
       }
     });
 

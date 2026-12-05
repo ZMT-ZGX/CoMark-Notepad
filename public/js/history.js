@@ -67,8 +67,10 @@ function renderRevisions(revisions) {
 }
 
 async function previewRevision(revisionId) {
+  const targetPadId = revisionPadId;
   try {
-    const rev = await getRevisionApi(revisionPadId, revisionId);
+    const rev = await getRevisionApi(targetPadId, revisionId);
+    if (targetPadId !== revisionPadId) return;
     previewingRevision = rev;
     $('#revision-preview-meta').textContent = `v${rev.textVersion} · ${timeAgo(rev.createdAt)} · ${rev.charCount} 字 · ${rev.authorName || rev.authorCode || '匿名'}`;
     // textContent, never innerHTML: snapshot bodies are user content.

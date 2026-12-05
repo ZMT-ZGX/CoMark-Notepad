@@ -7,6 +7,8 @@ const { UnauthorizedError } = require('../utils/errors');
 const { generateUserCode, signSessionToken, verifySessionToken } = require('../utils/crypto');
 const session = require('../auth/session');
 const { SESSION_TOKEN_TTL_DAYS, cookieFlags } = require('../config');
+const wsConnections = require('../ws/connections');
+const { safeClose } = require('../ws/close');
 const { validate } = require('../middlewares/validate');
 const { RegisterSchema, VerifySchema, UpdateProfileSchema } = require('../validators/auth');
 
@@ -113,10 +115,26 @@ function createRouter(store: any) {
     // Only revoke tokens that carry a valid HMAC signature. An unsigned or
     // forged string would just insert garbage into the revoked_tokens table,
     // gradually inflating it with every unauthenticated POST /logout request.
-    if (cookieToken && verifySessionToken(cookieToken))
+    const revokedTokens: string[] = [];
+    if (cookieToken && verifySessionToken(cookieToken)) {
       session.revokeToken(cookieToken, nowSec + ttl);
-    if (headerToken && typeof headerToken === 'string' && verifySessionToken(headerToken))
+      revokedTokens.push(cookieToken);
+    }
+    if (headerToken && typeof headerToken === 'string' && verifySessionToken(headerToken)) {
       session.revokeToken(headerToken, nowSec + ttl);
+      revokedTokens.push(headerToken);
+    }
+    if (revokedTokens.length > 0) {
+      const toClose: any[] = [];
+      wsConnections.forEach((ws: any) => {
+        if (ws.sessionToken && revokedTokens.includes(ws.sessionToken)) {
+          toClose.push(ws);
+        }
+      });
+      for (const ws of toClose) {
+        safeClose(ws, 4401, 'Session revoked');
+      }
+    }
 
     res.setHeader('Set-Cookie', `session_token=; ${cookieFlags}; Max-Age=0`);
     res.json({ ok: true });

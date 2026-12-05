@@ -14,6 +14,18 @@ let debounceTimer = null;
 let searchAbort = null;
 let lastQuery = '';
 
+export function toggleSearch() {
+  const bar = $('#search-bar');
+  const input = $('#search-input');
+  if (!bar || !input) return;
+  if (bar.hidden) {
+    bar.hidden = false;
+    input.focus();
+  } else {
+    closeSearch();
+  }
+}
+
 export function initSearch() {
   const btn = $('#search-btn');
   const bar = $('#search-bar');
@@ -22,10 +34,7 @@ export function initSearch() {
 
   if (!btn || !bar || !input) return;
 
-  btn.addEventListener('click', () => {
-    bar.hidden = false;
-    input.focus();
-  });
+  btn.addEventListener('click', toggleSearch);
 
   closeBtn.addEventListener('click', closeSearch);
 
@@ -43,18 +52,6 @@ export function initSearch() {
     if (e.key === 'Escape') {
       e.preventDefault();
       closeSearch();
-    }
-  });
-
-  document.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'f' || e.key === 'F')) {
-      e.preventDefault();
-      if (bar.hidden) {
-        bar.hidden = false;
-        input.focus();
-      } else {
-        closeSearch();
-      }
     }
   });
 }

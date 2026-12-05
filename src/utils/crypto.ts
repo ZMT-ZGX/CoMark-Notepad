@@ -30,12 +30,15 @@ function verifySessionToken(token: string): string | null {
   if (!userId || !tsStr || !sig) return null;
   const expiresAt = parseInt(tsStr, 36);
   if (isNaN(expiresAt) || Date.now() / 1000 > expiresAt) return null;
+  if (!sig || !/^[0-9a-f]{64}$/.test(sig)) return null;
   const expected = crypto
     .createHmac('sha256', SESSION_SECRET)
     .update(`${userId}.${tsStr}`)
     .digest('hex');
-  if (sig.length !== expected.length) return null;
-  return crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected)) ? userId : null;
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  if (sigBuf.length !== expectedBuf.length) return null;
+  return crypto.timingSafeEqual(sigBuf, expectedBuf) ? userId : null;
 }
 
 function hashPassword(password: string): Promise<string | null> {
@@ -63,7 +66,7 @@ function verifyPassword(password: string, stored: string): Promise<boolean> {
       const salt = Buffer.from(parts[1], 'hex');
       const hash = Buffer.from(parts[2], 'hex');
       crypto.scrypt(pw, salt, 64, (err: Error | null, derivedKey: Buffer) => {
-        if (err) return resolve(false);
+        if (err || hash.length !== derivedKey.length) return resolve(false);
         resolve(crypto.timingSafeEqual(hash, derivedKey));
       });
     } catch {

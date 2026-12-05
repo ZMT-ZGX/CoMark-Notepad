@@ -72,220 +72,251 @@ function initWSS(
   const patchDeps = { padService, writeAccessService };
 
   wss.on('connection', (ws: CoMarkWebSocket, req: any) => {
-    // The handshake never passes through Express, so `trust proxy` does not
-    // apply here: resolve the client address ourselves (proxy hops + IPv6
-    // subnet normalization, see utils/clientIp.ts). The raw socket address put
-    // every client behind Caddy/Nginx into the proxy's single bucket, turning
-    // the per-IP ceiling into a global one.
     const clientIp = clientIpKey(resolveClientIp(req));
-
-    // Reserve a slot before any async work so the connection ceiling
-    // covers pending auth sockets too.
-    connections.reserve(clientIp);
-    let reserved = true;
+    let reserved = false;
     const releaseReservation = () => {
       if (!reserved) return;
       reserved = false;
       connections.releaseReservation(clientIp);
     };
-    ws.once('close', releaseReservation);
-
-    // ── Connection ceilings ──────────────────────────────────────
-    if (connections.getTotalCount() + connections.getPendingTotal() > MAX_WS_CONNECTIONS) {
-      safeClose(ws, 1013, 'Server overloaded');
-      return;
-    }
-    if (
-      connections.getIpCount(clientIp) + connections.getPendingIpCount(clientIp) >
-      MAX_WS_CONNECTIONS_PER_IP
-    ) {
-      safeClose(ws, 1013, 'Connection limit reached for this IP');
-      return;
-    }
-
-    // ── Origin check ─────────────────────────────────────────────
-    const origin = req.headers.origin;
-    // `isAllowedOrigin` returns true for a MISSING origin, a fail-open default
-    // that admits any client which simply omits the header. Browsers always
-    // send Origin on a WS handshake, so the only clients that omit it are
-    // non-browser ones: fail closed unless the operator opted in.
-    if (!origin ? !WS_ALLOW_NO_ORIGIN : !isAllowedOrigin(origin)) {
-      safeClose(ws, 4400, 'Invalid origin');
-      return;
-    }
-
-    // ── Parse padId ──────────────────────────────────────────────
-    const url = new URL(req.url, 'http://localhost');
-    const rawPadParam = url.searchParams.get('pad');
-    const rawPad = Number(rawPadParam);
-    if (!Number.isInteger(rawPad) || rawPad <= 0) {
-      safeClose(ws, 4400, 'Invalid pad id');
-      return;
-    }
-    const padId = rawPad;
-
-    // ── Session ──────────────────────────────────────────────────
-    const cookieToken = parseCookies(req.headers.cookie || '')['session_token'];
-    const token = cookieToken || null;
-    const userId = session.verify(token);
-    ws.userId = userId && admissionDb.users.exists(userId) ? userId : null;
-
-    // ── Access control ───────────────────────────────────────────
-    const targetPad = admissionDb.pads.findById(padId);
-    if (!targetPad) {
-      safeClose(ws, 4404, 'Pad not found');
-      return;
-    }
-    if (!targetPad.ownerUserId || targetPad.ownerUserId === ws.userId) {
-      // Public pad or owner — allow
-    } else if (
-      !ws.userId ||
-      !admissionDb.invitations.hasAccessGrant(targetPad.ownerUserId, ws.userId)
-    ) {
-      safeClose(ws, 4401, 'Access denied');
-      return;
-    }
-
-    // ── Finalize: register connection, bind message/close handlers ──
-    function finalizeConnection(unlockToken: string | null = null) {
-      ws.ipAddress = clientIp;
-      ws.clientId = generateId();
-      ws.padId = padId;
-      ws.isAlive = true;
-      ws.unlockToken = unlockToken;
-      ws.patchWindowStart = Date.now();
-      ws.patchCount = 0;
-      ws.lastPresenceSent = 0;
-
+    ws.on('error', () => {
       releaseReservation();
-      connections.add(ws, { clientId: ws.clientId, padId, userId: ws.userId, ipAddress: clientIp });
+      connections.remove(ws);
+    });
 
-      ws.on('pong', () => {
-        ws.isAlive = true;
-      });
-      ws.on('close', () => {
-        connections.remove(ws);
-        const remaining = connections.getPadCount(padId);
-        // Drop cooldown state for pads nobody is on, so the map can't grow
-        // without bound on a long-lived server.
-        if (!remaining) lastPresenceResetAt.delete(padId);
-        broadcast.toPad(padId, { type: 'online-count', padId, count: remaining });
-        broadcast.toPad(padId, { type: 'presence', padId, wsId: ws.clientId, gone: true });
-      });
-      ws.on('error', () => connections.remove(ws));
-      ws.on('message', (raw: Buffer) => {
-        // Last-resort net: a throw from anywhere below would otherwise escape
-        // into ws's receiver and take the process down (there is no
-        // uncaughtException handler). Reject-don't-crash.
-        try {
-          let rawObj: unknown;
-          try {
-            rawObj = JSON.parse(raw as unknown as string);
-          } catch {
-            return;
-          }
-          const parsed = parseWsMessage(rawObj);
-          if (!parsed.ok) {
-            rejectFrame(ws, 'Invalid message', parsed.error);
-            return;
-          }
-          // Read-only while the database is damaged — the same boot-time
-          // verdict the HTTP write gate and the readiness probe use. A patch
-          // is a write, and SQLite advises against writing to a corrupted
-          // database. 1013: a server-side condition a retry may find gone.
-          if (
-            parsed.data.type === 'patch' &&
-            admissionDb.databaseIntegrity &&
-            !admissionDb.databaseIntegrity().ok
-          ) {
-            logger.warn(
-              { padId: ws.padId, clientId: ws.clientId },
-              'Patch refused: database integrity check failed (instance is read-only)'
-            );
-            safeClose(ws, 1013, 'Database integrity check failed');
-            return;
-          }
-          handleMessage(ws, parsed.data, patchDeps);
-        } catch (err) {
-          logger.error({ err }, 'WS message handler failed');
-          safeClose(ws, 4000, 'Internal error');
-        }
-      });
-
-      // ── Hello + presence bootstrap ────────────────────────────
-      ws.send(JSON.stringify({ type: 'hello', wsId: ws.clientId, padId, userId: ws.userId }));
-      // A joiner clears the room's presence throttle so everyone answers the
-      // request below immediately instead of waiting out their 400ms window.
-      // Without a cooldown a client that reconnects in a loop makes every peer
-      // rebroadcast on every join — O(N^2) frames from a single socket — so the
-      // reset is capped at one per pad per PRESENCE_RESET_COOLDOWN_MS.
-      const now = Date.now();
-      if (now - (lastPresenceResetAt.get(padId) || 0) >= PRESENCE_RESET_COOLDOWN_MS) {
-        lastPresenceResetAt.set(padId, now);
-        for (const peer of connections.getPadClients(padId) || []) {
-          peer.lastPresenceSent = 0;
-        }
+    try {
+      // ── Connection ceilings ──────────────────────────────────────
+      if (connections.getTotalCount() + connections.getPendingTotal() >= MAX_WS_CONNECTIONS) {
+        safeClose(ws, 1013, 'Server overloaded');
+        return;
       }
-      broadcast.toPad(padId, { type: 'presence-request', padId });
-      broadcast.toPad(padId, {
-        type: 'online-count',
-        padId,
-        count: connections.getPadCount(padId),
-      });
-    }
+      if (
+        connections.getIpCount(clientIp) + connections.getPendingIpCount(clientIp) >=
+        MAX_WS_CONNECTIONS_PER_IP
+      ) {
+        safeClose(ws, 1013, 'Connection limit reached for this IP');
+        return;
+      }
 
-    // ── Password-protected pad: auth handshake ──────────────────
-    if (targetPad.password) {
-      const authTimer = setTimeout(() => safeClose(ws, 4403, 'Pad locked'), 1500);
-      ws.once('close', () => clearTimeout(authTimer));
-      ws.once('message', (raw: Buffer) => {
-        clearTimeout(authTimer);
-        try {
-          let rawObj: unknown;
+      // ── Origin check ─────────────────────────────────────────────
+      const origin = req.headers.origin;
+      // `isAllowedOrigin` returns true for a MISSING origin, a fail-open default
+      // that admits any client which simply omits the header. Browsers always
+      // send Origin on a WS handshake, so the only clients that omit it are
+      // non-browser ones: fail closed unless the operator opted in.
+      if (!origin ? !WS_ALLOW_NO_ORIGIN : !isAllowedOrigin(origin)) {
+        safeClose(ws, 4400, 'Invalid origin');
+        return;
+      }
+
+      // ── Parse padId ──────────────────────────────────────────────
+      const url = new URL(req.url || '/', 'http://localhost');
+      const rawPadParam = url.searchParams.get('pad');
+      const rawPad = Number(rawPadParam);
+      if (!Number.isInteger(rawPad) || rawPad <= 0) {
+        safeClose(ws, 4400, 'Invalid pad id');
+        return;
+      }
+      const padId = rawPad;
+
+      // ── Session ──────────────────────────────────────────────────
+      const cookieToken = parseCookies(req.headers.cookie || '')['session_token'];
+      const token = cookieToken || null;
+      const userId = session.verify(token);
+      ws.userId = userId && admissionDb.users.exists(userId) ? userId : null;
+
+      // ── Access control ───────────────────────────────────────────
+      const targetPad = admissionDb.pads.findById(padId);
+      if (!targetPad) {
+        safeClose(ws, 4404, 'Pad not found');
+        return;
+      }
+      if (!targetPad.ownerUserId || targetPad.ownerUserId === ws.userId) {
+        // Public pad or owner — allow
+      } else if (
+        !ws.userId ||
+        !admissionDb.invitations.hasAccessGrant(targetPad.ownerUserId, ws.userId)
+      ) {
+        safeClose(ws, 4401, 'Access denied');
+        return;
+      }
+
+      // ── Finalize: register connection, bind message/close handlers ──
+      function finalizeConnection(unlockToken: string | null = null) {
+        ws.ipAddress = clientIp;
+        ws.clientId = generateId();
+        ws.padId = padId;
+        ws.isAlive = true;
+        ws.sessionToken = ws.userId ? token : null;
+        ws.unlockToken = unlockToken;
+        ws.patchWindowStart = Date.now();
+        ws.patchCount = 0;
+        ws.lastPresenceSent = 0;
+
+        releaseReservation();
+        connections.add(ws, {
+          clientId: ws.clientId,
+          padId,
+          userId: ws.userId,
+          ipAddress: clientIp,
+        });
+
+        ws.on('pong', () => {
+          ws.isAlive = true;
+        });
+        ws.on('close', () => {
+          connections.remove(ws);
+          const remaining = connections.getPadCount(padId);
+          // Drop cooldown state for pads nobody is on, so the map can't grow
+          // without bound on a long-lived server.
+          if (!remaining) lastPresenceResetAt.delete(padId);
+          broadcast.toPad(padId, { type: 'online-count', padId, count: remaining });
+          broadcast.toPad(padId, { type: 'presence', padId, wsId: ws.clientId, gone: true });
+        });
+        ws.on('message', (raw: Buffer) => {
+          // Last-resort net: a throw from anywhere below would otherwise escape
+          // into ws's receiver and take the process down (there is no
+          // uncaughtException handler). Reject-don't-crash.
           try {
-            rawObj = JSON.parse(raw as unknown as string);
-          } catch {
-            rejectFrame(ws, 'Invalid message', 'auth handshake: unparseable JSON');
-            return;
+            let rawObj: unknown;
+            try {
+              rawObj = JSON.parse(raw as unknown as string);
+            } catch {
+              return;
+            }
+            const parsed = parseWsMessage(rawObj);
+            if (!parsed.ok) {
+              rejectFrame(ws, 'Invalid message', parsed.error);
+              return;
+            }
+            // Read-only while the database is damaged — the same boot-time
+            // verdict the HTTP write gate and the readiness probe use. A patch
+            // is a write, and SQLite advises against writing to a corrupted
+            // database. 1013: a server-side condition a retry may find gone.
+            if (
+              parsed.data.type === 'patch' &&
+              admissionDb.databaseIntegrity &&
+              !admissionDb.databaseIntegrity().ok
+            ) {
+              logger.warn(
+                { padId: ws.padId, clientId: ws.clientId },
+                'Patch refused: database integrity check failed (instance is read-only)'
+              );
+              safeClose(ws, 1013, 'Database integrity check failed');
+              return;
+            }
+            handleMessage(ws, parsed.data, patchDeps);
+          } catch (err) {
+            logger.error({ err }, 'WS message handler failed');
+            safeClose(ws, 4000, 'Internal error');
           }
-          const parsed = parseWsMessage(rawObj);
-          if (!parsed.ok) {
-            rejectFrame(ws, 'Invalid message', parsed.error);
-            return;
+        });
+
+        // ── Hello + presence bootstrap ────────────────────────────
+        ws.send(JSON.stringify({ type: 'hello', wsId: ws.clientId, padId, userId: ws.userId }));
+        // A joiner clears the room's presence throttle so everyone answers the
+        // request below immediately instead of waiting out their 400ms window.
+        // Without a cooldown a client that reconnects in a loop makes every peer
+        // rebroadcast on every join — O(N^2) frames from a single socket — so the
+        // reset is capped at one per pad per PRESENCE_RESET_COOLDOWN_MS.
+        const now = Date.now();
+        if (now - (lastPresenceResetAt.get(padId) || 0) >= PRESENCE_RESET_COOLDOWN_MS) {
+          lastPresenceResetAt.set(padId, now);
+          for (const peer of connections.getPadClients(padId) || []) {
+            peer.lastPresenceSent = 0;
           }
-          if (parsed.data.type !== 'auth') {
-            rejectFrame(ws, 'Expected auth message', `got ${parsed.data.type}`);
-            return;
-          }
-          if (!padService || !padService.isValidUnlockToken(parsed.data.padToken, padId)) {
-            safeClose(ws, 4403, 'Pad locked');
-            return;
-          }
-          finalizeConnection(parsed.data.padToken);
-        } catch (err) {
-          logger.error({ err }, 'WS auth handshake failed');
-          safeClose(ws, 4000, 'Internal error');
         }
-      });
-    } else {
-      finalizeConnection(null);
+        broadcast.toPad(padId, { type: 'presence-request', padId });
+        broadcast.toPad(padId, {
+          type: 'online-count',
+          padId,
+          count: connections.getPadCount(padId),
+        });
+      }
+
+      // ── Password-protected pad: auth handshake ──────────────────
+      if (targetPad.password) {
+        // Reserve a slot only for admitted sockets entering the async auth window.
+        connections.reserve(clientIp);
+        reserved = true;
+        ws.once('close', releaseReservation);
+        const authTimer = setTimeout(() => {
+          releaseReservation();
+          safeClose(ws, 4403, 'Pad locked');
+        }, 1500);
+        ws.once('close', () => clearTimeout(authTimer));
+        ws.once('message', (raw: Buffer) => {
+          clearTimeout(authTimer);
+          try {
+            let rawObj: unknown;
+            try {
+              rawObj = JSON.parse(raw as unknown as string);
+            } catch {
+              releaseReservation();
+              rejectFrame(ws, 'Invalid message', 'auth handshake: unparseable JSON');
+              return;
+            }
+            const parsed = parseWsMessage(rawObj);
+            if (!parsed.ok) {
+              releaseReservation();
+              rejectFrame(ws, 'Invalid message', parsed.error);
+              return;
+            }
+            if (parsed.data.type !== 'auth') {
+              releaseReservation();
+              rejectFrame(ws, 'Expected auth message', `got ${parsed.data.type}`);
+              return;
+            }
+            if (!padService || !padService.isValidUnlockToken(parsed.data.padToken, padId)) {
+              releaseReservation();
+              safeClose(ws, 4403, 'Pad locked');
+              return;
+            }
+            finalizeConnection(parsed.data.padToken);
+          } catch (err) {
+            releaseReservation();
+            logger.error({ err }, 'WS auth handshake failed');
+            safeClose(ws, 4000, 'Internal error');
+          }
+        });
+      } else {
+        finalizeConnection(null);
+      }
+    } catch (err) {
+      logger.warn({ err }, 'WS connection error');
+      releaseReservation();
+      safeClose(ws, 4400, 'Invalid request');
     }
   });
 
   // ── Heartbeat ────────────────────────────────────────────────────
   const heartbeatTimer = setInterval(() => {
-    connections.forEach((ws: CoMarkWebSocket) => {
+    const snapshot: CoMarkWebSocket[] = [];
+    connections.forEach((ws: CoMarkWebSocket) => snapshot.push(ws));
+    for (const ws of snapshot) {
       if (ws.readyState !== 1) {
         connections.remove(ws);
-        return;
+        continue;
+      }
+      if (ws.sessionToken && session.isTokenRevoked(ws.sessionToken)) {
+        safeClose(ws, 4401, 'Session revoked');
+        continue;
+      }
+      if (
+        ws.unlockToken &&
+        padService &&
+        !padService.isValidUnlockToken(ws.unlockToken, ws.padId)
+      ) {
+        safeClose(ws, 4403, 'Pad locked');
+        continue;
       }
       if (ws.isAlive === false) {
         ws.terminate();
-        return;
+        continue;
       }
       ws.isAlive = false;
       ws.ping();
-    });
+    }
   }, HEARTBEAT_INTERVAL_MS);
 
   return { wss, heartbeatTimer };
