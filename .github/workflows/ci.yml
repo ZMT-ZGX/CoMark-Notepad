@@ -73,6 +73,15 @@ jobs:
           docker stop test-app
           docker rm test-app
 
+  backup-restore:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run the isolated Docker backup and restore drill
+        run: ./scripts/backup-drill.sh
+
   e2e:
     runs-on: ubuntu-latest
     needs: [lint, test]
