@@ -159,24 +159,6 @@ header {
   position: relative;
 }
 
-.hub-back-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-secondary);
-  text-decoration: none;
-  font-size: 13px;
-  padding: 4px 2px;
-}
-.hub-back-btn:hover {
-  color: var(--primary);
-}
-
-.hub-divider {
-  color: var(--text-tertiary);
-  font-size: 13px;
-}
-
 .header-left h1 {
   font-size: 13px;
   font-weight: 700;
@@ -1335,8 +1317,6 @@ body:has(.write-access-banner:not([hidden])) header {
     padding: 8px 12px;
   }
   .header-left h1,
-  .hub-divider,
-  .hub-back-btn span,
   .online-badge,
   .presence-list,
   .status,
@@ -1391,8 +1371,6 @@ body:has(.write-access-banner:not([hidden])) header {
   padding: 8px 12px;
 }
 .is-mobile .header-left h1,
-.is-mobile .hub-divider,
-.is-mobile .hub-back-btn span,
 .is-mobile .online-badge,
 .is-mobile .presence-list,
 .is-mobile .status,

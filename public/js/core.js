@@ -76,7 +76,6 @@ export const state = {
   userCode: null,
   longPressed: false,
   toastTimer: null,
-  previewTargetId: null,
   sendTimeout: null,
   // Per-pad reliable-delivery state (see getPadSync).
   padSync: {},
