@@ -9,6 +9,7 @@ const {
   GoneError,
 } = require('../utils/errors');
 const { generateInviteToken } = require('../utils/crypto');
+const { safeClose } = require('../ws/close');
 
 class InviteService {
   store: DataStore;
@@ -97,9 +98,10 @@ class InviteService {
       for (const ws of Array.from(clients) as CoMarkWebSocket[]) {
         if (ws.userId === ownerUserId) continue;
         if (ws.userId && this.store.hasAccessGrant(ownerUserId, ws.userId)) continue;
-        try {
-          ws.close(4401, 'Access revoked');
-        } catch {}
+        // Every close goes through safeClose (AGENTS.md): `ws` throws a
+        // synchronous RangeError on a reason over 123 bytes, and a throw from
+        // inside a service method has no net below it.
+        safeClose(ws, 4401, 'Access revoked');
       }
     }
   }

@@ -26,3 +26,7 @@ tests/e2e/.e2e-data-dir
 skills-lock.json
 *.base
 .ai-memory/
+bench/last-run.json
+# scripts/backup.sh writes here by default: database snapshots and the uploads
+# archive are user data, never repo content.
+backups/

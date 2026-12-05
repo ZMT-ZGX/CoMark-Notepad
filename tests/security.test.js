@@ -142,6 +142,138 @@ test('malformed WS frames do not crash the server', async () => {
   }
 });
 
+// ── Client IP on the WebSocket path ─────────────────────────────────────
+//
+// The WS handshake is an HTTP `upgrade` on the raw server, so Express's
+// `trust proxy` never runs for it. Behind the documented Caddy/Nginx topology
+// every socket therefore carried the proxy's own address, and the per-IP
+// ceiling collapsed into ONE bucket for the whole instance: the 11th
+// concurrent socket anywhere was refused with 1013.
+
+/**
+ * Open one socket against public pad 1 and report what the server did with it:
+ * 'admitted' once `hello` arrives, otherwise the close code. An admitted
+ * socket stays open (holding its slot) until the caller terminates it.
+ */
+function probeWs(server, headers = {}) {
+  return new Promise((resolve) => {
+    const socket = new WebSocket(`${server.wsUrl}/?pad=1`, { headers });
+    let settled = false;
+    const done = (outcome) => {
+      if (settled) return;
+      settled = true;
+      resolve({ outcome, socket });
+    };
+    socket.on('message', (raw) => {
+      let msg;
+      try {
+        msg = JSON.parse(String(raw));
+      } catch {
+        return;
+      }
+      if (msg.type === 'hello') done('admitted');
+    });
+    socket.once('close', (code) => done(code));
+    socket.once('error', () => done('error'));
+    setTimeout(() => done('timeout'), 3000).unref();
+  });
+}
+
+test('WS per-IP limit honours X-Forwarded-For behind one trusted proxy hop', async () => {
+  const server = await startServer({ MAX_WS_CONNECTIONS_PER_IP: '3', TRUST_PROXY_HOPS: '1' });
+  const sockets = [];
+  try {
+    const open = async (xff) => {
+      const r = await probeWs(server, { 'X-Forwarded-For': xff });
+      sockets.push(r.socket);
+      return r.outcome;
+    };
+    // Client A fills its own bucket.
+    for (let i = 0; i < 3; i++) assert.equal(await open('203.0.113.10'), 'admitted');
+    assert.equal(await open('203.0.113.10'), 1013, 'the ceiling still binds per client');
+    // Client B sits behind the SAME proxy. Before the fix it shared the
+    // proxy's socket address with A and was refused here.
+    for (let i = 0; i < 3; i++) assert.equal(await open('203.0.113.11'), 'admitted');
+    assert.equal(await open('203.0.113.11'), 1013);
+  } finally {
+    for (const socket of sockets) socket.terminate();
+    await stopServer(server);
+  }
+});
+
+test('WS per-IP limit ignores X-Forwarded-For when no proxy hop is trusted', async () => {
+  const server = await startServer({ MAX_WS_CONNECTIONS_PER_IP: '3' });
+  const sockets = [];
+  try {
+    const open = async (xff) => {
+      const r = await probeWs(server, { 'X-Forwarded-For': xff });
+      sockets.push(r.socket);
+      return r.outcome;
+    };
+    // Every socket below really comes from one address; a client-chosen
+    // header must not be able to split that bucket.
+    for (let i = 0; i < 3; i++) assert.equal(await open(`198.51.100.${i}`), 'admitted');
+    assert.equal(await open('198.51.100.250'), 1013);
+  } finally {
+    for (const socket of sockets) socket.terminate();
+    await stopServer(server);
+  }
+});
+
+test('WS per-IP limit counts trusted hops from the right and distrusts a short header', async () => {
+  const server = await startServer({ MAX_WS_CONNECTIONS_PER_IP: '3', TRUST_PROXY_HOPS: '2' });
+  const sockets = [];
+  try {
+    const open = async (xff) => {
+      const r = await probeWs(server, { 'X-Forwarded-For': xff });
+      sockets.push(r.socket);
+      return r.outcome;
+    };
+    // Chain: client → proxy A → proxy B (the socket peer). B appends A's
+    // address and A appends the client's, so the client is the SECOND entry
+    // from the right, whatever the innermost proxy happened to be.
+    for (let i = 0; i < 3; i++) assert.equal(await open(`198.51.100.7, 10.0.0.${i}`), 'admitted');
+    assert.equal(await open('198.51.100.7, 10.0.0.99'), 1013);
+    assert.equal(await open('198.51.100.8, 10.0.0.5'), 'admitted', 'a different client is admitted');
+
+    // One address where two hops are trusted: the header does not match the
+    // configured chain, so its remaining (client-writable) entry must not be
+    // trusted. Such sockets fall back to the socket address and share a bucket.
+    for (let i = 0; i < 3; i++) assert.equal(await open(`192.0.2.${i}`), 'admitted');
+    assert.equal(await open('192.0.2.200'), 1013);
+  } finally {
+    for (const socket of sockets) socket.terminate();
+    await stopServer(server);
+  }
+});
+
+test('WS per-IP limit buckets IPv6 clients by /56 subnet, like the HTTP limiters', async () => {
+  const server = await startServer({ MAX_WS_CONNECTIONS_PER_IP: '3', TRUST_PROXY_HOPS: '1' });
+  const sockets = [];
+  try {
+    const open = async (xff) => {
+      const r = await probeWs(server, { 'X-Forwarded-For': xff });
+      sockets.push(r.socket);
+      return r.outcome;
+    };
+    // Four distinct addresses inside one /56: a single client rotating its
+    // interface identifier must not get four buckets.
+    const sameSubnet = [
+      '2001:db8:aaaa:bbbb:0:0:0:1',
+      '2001:db8:aaaa:bbbb::2',
+      '2001:db8:aaaa:bbbb:1111:2222:3333:4444',
+      '2001:db8:aaaa:bbbb:9999::abcd',
+    ];
+    for (let i = 0; i < 3; i++) assert.equal(await open(sameSubnet[i]), 'admitted');
+    assert.equal(await open(sameSubnet[3]), 1013);
+    // A different /56 is a different client.
+    assert.equal(await open('2001:db8:aaaa:cccd::1'), 'admitted');
+  } finally {
+    for (const socket of sockets) socket.terminate();
+    await stopServer(server);
+  }
+});
+
 test('rejected upload leaves no orphan file on disk (lock-before-rename)', async () => {
   const server = await startServer();
   try {

@@ -25,6 +25,27 @@ export default [
       'no-empty': ['error', { allowEmptyCatch: true }],
       'prefer-const': 'warn',
       'no-var': 'error',
+      // AGENTS.md: every socket close goes through safeClose() (ws/close.ts).
+      // `ws` throws a synchronous RangeError on a reason over 123 bytes, and
+      // that throw escapes into a ws listener and takes the whole instance
+      // down. The rule was written down and still got broken twice, so it is
+      // enforced here — at commit time (lint-staged) and in CI.
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector:
+            "CallExpression > MemberExpression[object.type='Identifier'][object.name='ws'][property.type='Identifier'][property.name='close']",
+          message:
+            'Use safeClose(ws, code, reason) from ws/close.ts. A direct ws.close() can throw a synchronous RangeError and kill the process.',
+        },
+      ],
+    },
+  },
+  {
+    // safeClose is the single place that is allowed to call ws.close().
+    files: ['src/ws/close.ts'],
+    rules: {
+      'no-restricted-syntax': 'off',
     },
   },
   {

@@ -17,6 +17,7 @@ const { parseCookies } = require('../middlewares/auth');
 const { isAllowedOrigin } = require('../middlewares/security');
 const db = require('../db');
 const { generateId } = require('../utils/crypto');
+const { resolveClientIp, clientIpKey } = require('../utils/clientIp');
 const logger = require('../utils/logger');
 const { safeClose } = require('./close');
 const {
@@ -71,7 +72,12 @@ function initWSS(
   const patchDeps = { padService, writeAccessService };
 
   wss.on('connection', (ws: CoMarkWebSocket, req: any) => {
-    const clientIp = req.socket.remoteAddress;
+    // The handshake never passes through Express, so `trust proxy` does not
+    // apply here: resolve the client address ourselves (proxy hops + IPv6
+    // subnet normalization, see utils/clientIp.ts). The raw socket address put
+    // every client behind Caddy/Nginx into the proxy's single bucket, turning
+    // the per-IP ceiling into a global one.
+    const clientIp = clientIpKey(resolveClientIp(req));
 
     // Reserve a slot before any async work so the connection ceiling
     // covers pending auth sockets too.
@@ -181,6 +187,22 @@ function initWSS(
           const parsed = parseWsMessage(rawObj);
           if (!parsed.ok) {
             rejectFrame(ws, 'Invalid message', parsed.error);
+            return;
+          }
+          // Read-only while the database is damaged — the same boot-time
+          // verdict the HTTP write gate and the readiness probe use. A patch
+          // is a write, and SQLite advises against writing to a corrupted
+          // database. 1013: a server-side condition a retry may find gone.
+          if (
+            parsed.data.type === 'patch' &&
+            admissionDb.databaseIntegrity &&
+            !admissionDb.databaseIntegrity().ok
+          ) {
+            logger.warn(
+              { padId: ws.padId, clientId: ws.clientId },
+              'Patch refused: database integrity check failed (instance is read-only)'
+            );
+            safeClose(ws, 1013, 'Database integrity check failed');
             return;
           }
           handleMessage(ws, parsed.data, patchDeps);

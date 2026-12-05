@@ -16,7 +16,7 @@ export async function openMarkdownPreview(file) {
   state.previewTargetId = file.id;
   titleEl.textContent = file.originalName;
   bodyEl.className = 'preview-body is-loading';
-  bodyEl.textContent = 'Loading...';
+  bodyEl.textContent = '正在排版';
   if (tocEl) tocEl.innerHTML = '';
   openModal(modal);
 

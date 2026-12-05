@@ -27,6 +27,12 @@ function createRouter(db: any, getServerPort: (() => number) | null) {
   // findAll() here would pull every pad body into memory on each probe.
   router.get('/health/ready', (req: any, res: any) => {
     try {
+      // The boot-time verdict (db/sqlite.ts checkIntegrity). A damaged
+      // database still opens and still answers some queries, so reachability
+      // alone is not readiness.
+      if (db.databaseIntegrity && !db.databaseIntegrity().ok) {
+        return res.status(503).json({ status: 'error', error: 'database integrity check failed' });
+      }
       res.json({
         status: 'ok',
         uptime: process.uptime(),

@@ -5,7 +5,7 @@ const { FTS_SYNC_DEBOUNCE_MS } = require('../config');
 const logger = require('../utils/logger');
 const padFileRefs = require('./padFileRefs');
 
-import type { Pad } from '../types';
+import type { Pad, SearchRow } from '../types';
 
 // ── Per-pad body cache ────────────────────────────────────────────────
 // The WS patch path re-reads the full body from SQLite on every keystroke
@@ -21,7 +21,9 @@ const bodyCache = new Map<number, Pad>();
 function findById(id: number): Pad | undefined {
   const hit = bodyCache.get(id);
   if (hit) return { ...hit };
-  const row = sqlite.prepareCached('SELECT * FROM pads WHERE id = ?').get(id);
+  const row = sqlite
+    .prepareCached('SELECT * FROM pads WHERE id = ? AND deleted_at IS NULL')
+    .get(id);
   if (!row) return undefined;
   const pad = rowToPad(row);
   bodyCache.set(id, pad);
@@ -38,23 +40,34 @@ function findAll(): Pad[] {
 // body just to render the sidebar or to gate a search result pulled megabytes
 // into memory per request. `text_version` IS included — a meta row must be
 // able to answer "what version is this pad on" (e.g. the conditional-update
-// check) without dragging the body out of SQLite.
-const META_COLUMNS = 'id, password, created_at, owner_user_id, creator_code, text_version';
+// check) without dragging the body out of SQLite. The revision-throttle
+// columns ride along so versionService.maybeSnapshot() can decide from the
+// same meta row the write already produced. `deleted_at IS NULL` filters the
+// trash out of every user-facing read path (M1: soft-deleted pads are 404 /
+// invisible everywhere; zero-visibility is the leak-prevention contract).
+const META_COLUMNS =
+  'id, password, created_at, owner_user_id, creator_code, text_version, deleted_at, last_revision_at, last_revision_version';
 
 function findByIdMeta(id: number): Pad | undefined {
-  const row = sqlite.prepareCached(`SELECT ${META_COLUMNS} FROM pads WHERE id = ?`).get(id);
+  const row = sqlite
+    .prepareCached(`SELECT ${META_COLUMNS} FROM pads WHERE id = ? AND deleted_at IS NULL`)
+    .get(id);
   return row ? rowToPadMeta(row) : undefined;
 }
 
 function findAllMeta(): Pad[] {
   return sqlite
-    .prepareCached(`SELECT ${META_COLUMNS} FROM pads ORDER BY id`)
+    .prepareCached(`SELECT ${META_COLUMNS} FROM pads WHERE deleted_at IS NULL ORDER BY id`)
     .all()
     .map(rowToPadMeta);
 }
 
+// Live pads only. This backs the MAX_PADS ceiling, and a trashed pad is
+// already on a timer (TRASH_TTL_DAYS) — counting it would let a user lock
+// themselves out of creating pads for as long as the trash retention.
 function count(): number {
-  return sqlite.prepareCached('SELECT COUNT(*) AS cnt FROM pads').get().cnt;
+  return sqlite.prepareCached('SELECT COUNT(*) AS cnt FROM pads WHERE deleted_at IS NULL').get()
+    .cnt;
 }
 
 function create(
@@ -195,27 +208,136 @@ function remove(id: number): void {
   sqlite.prepareCached('DELETE FROM pads WHERE id = ?').run(id);
 }
 
+// ── Soft delete / trash (revision-history-and-trash.md §5.3) ────────
+//
+// A soft delete flips `deleted_at` and removes the FTS row. The pad_ad /
+// pad_frd triggers only fire on physical DELETE, so file-reference edges and
+// revisions survive a soft delete by construction (attachments stay frozen
+// for a possible restore; history is preserved). The FTS row MUST be removed
+// explicitly — nothing else does it, and a missed row means the trashed body
+// stays searchable (silent data leak).
+
+function softDeletePad(id: number, deletedAt: number): boolean {
+  const db = sqlite.getDb();
+  const run = db.transaction(() => {
+    const result = db.prepare('UPDATE pads SET deleted_at = ? WHERE id = ?').run(deletedAt, id);
+    if (result.changes === 0) return false;
+    db.prepare('DELETE FROM pad_search WHERE id = ?').run(id);
+    return true;
+  });
+  const ok = run();
+  // A trashed pad must vanish from every cache-backed read too; the entry is
+  // rebuilt from scratch if the pad is ever restored.
+  bodyCache.delete(id);
+  return ok;
+}
+
+function restorePad(id: number): Pad | null {
+  const db = sqlite.getDb();
+  let restored: Pad | null = null;
+  const run = db.transaction(() => {
+    const row = db
+      .prepare('UPDATE pads SET deleted_at = NULL WHERE id = ? AND deleted_at IS NOT NULL')
+      .run(id);
+    if (row.changes === 0) return;
+    // Re-enter the FTS index. Reads the body inline: restores are rare and
+    // user-initiated, unlike the per-keystroke paths this module optimizes.
+    const pad = db.prepare('SELECT * FROM pads WHERE id = ?').get(id);
+    db.prepare('INSERT INTO pad_search(id, title, content) VALUES (?, ?, ?)').run(id, '', pad.text);
+    restored = rowToPad(pad);
+  });
+  run();
+  if (restored) bodyCache.delete(id);
+  return restored;
+}
+
+// Trash lookups deliberately bypass the `deleted_at IS NULL` filter — they
+// exist to see the trash. charCount rides along for the trash list UI.
+const TRASH_META_COLUMNS = `${META_COLUMNS}, LENGTH(text) AS char_count`;
+
+function trashRowToPad(row: any): Pad & { charCount: number } {
+  return { ...rowToPadMeta(row), charCount: row.char_count ?? 0 };
+}
+
+function findTrashPadMetaById(id: number): (Pad & { charCount: number }) | undefined {
+  const row = sqlite.prepareCached(`SELECT ${TRASH_META_COLUMNS} FROM pads WHERE id = ?`).get(id);
+  return row ? trashRowToPad(row) : undefined;
+}
+
+function listTrashMeta(): Array<Pad & { charCount: number }> {
+  return sqlite
+    .prepareCached(
+      `SELECT ${TRASH_META_COLUMNS} FROM pads WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC`
+    )
+    .all()
+    .map(trashRowToPad);
+}
+
+function findExpiredTrash(ttlMs: number): Array<{ id: number }> {
+  return sqlite
+    .prepareCached('SELECT id FROM pads WHERE deleted_at IS NOT NULL AND deleted_at <= ?')
+    .all(Date.now() - ttlMs);
+}
+
 /**
- * Full-text search via FTS5 (trigram tokenizer).
- * Returns padId + content (truncated to 200 chars).
+ * Bring the per-pad bodyCache entry in line with revision bookkeeping that has
+ * just been COMMITTED to the pads row. The cached pad feeds the next throttle
+ * decision, and a stale `lastRevisionAt` would re-fire the (time-based) trigger
+ * one write early for every snapshot taken.
+ *
+ * Cache only, on purpose: the UPDATE itself lives inside the snapshot
+ * transaction (db/revisions.ts writeSnapshot) and this runs after it commits.
+ * Patching the cache inside the transaction meant a failed COMMIT left the
+ * in-memory throttle ahead of what was stored — and the snapshot that failed
+ * to save was never retried.
  */
-function searchPads(
-  matchQuery: string
-): Array<{ id: number; content: string; ownerUserId: string | null }> {
+function syncRevisionMetaCache(
+  id: number,
+  lastRevisionAt: number,
+  lastRevisionVersion: number
+): void {
+  const hit = bodyCache.get(id);
+  if (hit) {
+    hit.lastRevisionAt = lastRevisionAt;
+    hit.lastRevisionVersion = lastRevisionVersion;
+  }
+}
+
+// Relevance cap on search results. It is applied in SQL TOGETHER with the
+// caller's pad-id filter, which is the whole point: capping first and
+// filtering by permission afterwards returned nothing whenever twenty
+// better-ranked pads belonged to someone else — a user's own pads became
+// unfindable for any common term on a multi-user instance.
+const SEARCH_RESULT_LIMIT = 20;
+
+/**
+ * Full-text search via FTS5 (trigram tokenizer), restricted to `padIds` (the
+ * pads the caller may read). Returns padId + content (truncated to 200 chars),
+ * best match first. `shortTokens` are the sub-3-char tokens of a mixed query;
+ * they cannot be expressed by the trigram index, so they ride along as LIKE
+ * terms — inside the same query, so the cap stays exact for mixed queries too.
+ */
+function searchPads(matchQuery: string, padIds: number[], shortTokens: string[] = []): SearchRow[] {
+  if (padIds.length === 0) return [];
   const db = sqlite.getDb();
   // bm25() gives relevance ranking; lower score = better match.
   // FTS5 requires the MATCH / bm25() operand to reference the virtual table by
   // its actual name (aliasing it as `s MATCH` fails with "no such column: s").
+  const idFilter = padIds.map(() => '?').join(',');
+  const short = likeConstraints(shortTokens, 's.content');
+  const where = ['pad_search MATCH ?', `s.id IN (${idFilter})`, short.where]
+    .filter(Boolean)
+    .join(' AND ');
   const rows = db
     .prepare(
       `SELECT s.id, substr(s.content, 1, 200) as content, p.owner_user_id as ownerUserId
        FROM pad_search s
        JOIN pads p ON p.id = s.id
-       WHERE pad_search MATCH ?
+       WHERE ${where}
        ORDER BY bm25(pad_search)
-       LIMIT 20`
+       LIMIT ${SEARCH_RESULT_LIMIT}`
     )
-    .all(matchQuery);
+    .all(matchQuery, ...padIds, ...short.params);
   return rows;
 }
 
@@ -263,6 +385,93 @@ function searchSnippet(matchQuery: string, padId?: number): string {
   }
 }
 
+// ── Substring search for short tokens (LIKE path) ───────────────────
+// The trigram tokenizer cannot represent tokens shorter than three unicode
+// characters: a 2-char CJK query ("架构") matches nothing under MATCH, and
+// FTS5 prefix queries ("tok*") are silently empty under trigram as well
+// (verified against the bundled SQLite). Tokens ≥3 chars already get substring
+// semantics for free — a trigram phrase "arch" is the trigram sequence of
+// "architecture". For the short ones we scan pad_search with LIKE instead:
+// the table is bounded by MAX_PADS, so a full scan is negligible, and SQLite
+// LIKE is case-insensitive for ASCII just like the trigram tokenizer.
+
+function escapeLike(token: string): string {
+  return token.replace(/[\\%_]/g, (c) => `\\${c}`);
+}
+
+// One LIKE constraint per short token, ANDed: `%tok%` with ESCAPE so user
+// input cannot inject % or _ wildcards. `column` qualifies the FTS content
+// column when the query joins other tables.
+function likeConstraints(
+  tokens: string[],
+  column = 'content'
+): { where: string; params: string[] } {
+  const escaped = tokens.map((t) => `%${escapeLike(t)}%`);
+  return {
+    where: escaped.map(() => `${column} LIKE ? ESCAPE '\\'`).join(' AND '),
+    params: escaped,
+  };
+}
+
+/**
+ * Short-token (1–2 unicode chars) substring search over `pad_search`,
+ * restricted to `padIds`. No relevance ranking — LIKE has none — but the
+ * caller's pad-id filter still precedes the cap (see SEARCH_RESULT_LIMIT).
+ */
+function searchPadsLike(tokens: string[], padIds: number[]): SearchRow[] {
+  if (tokens.length === 0 || padIds.length === 0) return [];
+  const db = sqlite.getDb();
+  const { where, params } = likeConstraints(tokens, 's.content');
+  const idFilter = padIds.map(() => '?').join(',');
+  return db
+    .prepare(
+      `SELECT s.id, substr(s.content, 1, 200) as content, p.owner_user_id as ownerUserId
+       FROM pad_search s
+       JOIN pads p ON p.id = s.id
+       WHERE s.id IN (${idFilter}) AND ${where}
+       LIMIT ${SEARCH_RESULT_LIMIT}`
+    )
+    .all(...padIds, ...params);
+}
+
+function getPadSearchContent(padId: number): string {
+  const row = sqlite.getDb().prepare('SELECT content FROM pad_search WHERE id = ?').get(padId);
+  return row?.content || '';
+}
+
+// Manual snippet builder for LIKE-path hits — FTS5's snippet() only works on
+// MATCH queries. Wraps the first token occurrence in the same private-use
+// delimiters the FTS path uses, so the client's escape-then-restore pipeline
+// treats both paths identically.
+const LIKE_SNIPPET_RADIUS = 40;
+
+function likeSnippet(content: string, tokens: string[]): string {
+  const lower = content.toLowerCase();
+  let at = -1;
+  let token: string | null = null;
+  for (const t of tokens) {
+    const idx = lower.indexOf(t.toLowerCase());
+    if (idx !== -1 && (at === -1 || idx < at)) {
+      at = idx;
+      token = t;
+    }
+  }
+  if (at === -1) return content.slice(0, 200);
+  const start = Math.max(0, at - LIKE_SNIPPET_RADIUS);
+  const end = Math.min(content.length, at + token!.length + LIKE_SNIPPET_RADIUS);
+  const head = start > 0 ? '…' : '';
+  const tail = end < content.length ? '…' : '';
+  return (
+    head +
+    content.slice(start, at) +
+    SNIPPET_MARK_OPEN +
+    content.slice(at, at + token!.length) +
+    SNIPPET_MARK_CLOSE +
+    content.slice(at + token!.length, end) +
+    tail
+  );
+}
+
 function rowToPad(row: any): Pad {
   return {
     id: row.id,
@@ -272,6 +481,9 @@ function rowToPad(row: any): Pad {
     createdAt: row.created_at,
     ownerUserId: row.owner_user_id ?? null,
     creatorCode: row.creator_code ?? null,
+    deletedAt: row.deleted_at ?? null,
+    lastRevisionAt: row.last_revision_at ?? null,
+    lastRevisionVersion: row.last_revision_version ?? 0,
   };
 }
 
@@ -288,6 +500,9 @@ function rowToPadMeta(row: any): Pad {
     createdAt: row.created_at,
     ownerUserId: row.owner_user_id ?? null,
     creatorCode: row.creator_code ?? null,
+    deletedAt: row.deleted_at ?? null,
+    lastRevisionAt: row.last_revision_at ?? null,
+    lastRevisionVersion: row.last_revision_version ?? 0,
   };
 }
 
@@ -300,8 +515,17 @@ module.exports = {
   create,
   updateText,
   updatePassword,
+  syncRevisionMetaCache,
   remove,
+  softDeletePad,
+  restorePad,
+  findTrashPadMetaById,
+  listTrashMeta,
+  findExpiredTrash,
   searchPads,
+  searchPadsLike,
+  getPadSearchContent,
+  likeSnippet,
   searchSnippet,
   flushSearchSyncNow,
 };

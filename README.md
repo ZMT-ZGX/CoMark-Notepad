@@ -21,6 +21,8 @@
 - **邀请制访问控制** — 三级权限（公开 / 受邀 / 管理员），HMAC Cookie 认证
 - **写权限门控**（公网部署）— `WRITE_ACCESS_MODE=gated` 下访客默认只读，输入口令获 7 天写权限（滑动续期），管理员可授予成员永久写权限（信任白名单，可撤销）。详见[写权限门控](#写权限门控)
 - **密码保护** — 单个 Pad 可独立设密；unlock token 只走 `X-Pad-Token` header / WS 首包 auth（不进 URL / access log）
+- **修订历史 + 回收站** — 每个 Pad 自动留存快照（可预览、可回滚）；删除是软删，30 天内可从回收站原样恢复。详见 [docs/revision-history-and-trash.md](docs/revision-history-and-trash.md)
+- **数据安全兜底** — 启动即做数据库完整性检查（损坏则进入**只读降级**，不再往坏库里写）；备份快照经过完整性校验与附件核对才算成功。详见 [docs/performance-and-data-security-2026-12.md](docs/performance-and-data-security-2026-12.md)
 - **深色 / 浅色主题** — 跟随系统 / 手动切换，Apple 设计风格
 - **移动端适配** — iOS Safari 兼容，左右滑切 Pad，AlloyFinger 手势
 - **二维码快速连接** — 手机扫码即可加入
@@ -56,7 +58,7 @@
 | 运行时校验 | Zod v4 |
 | 安全 | Helmet CSP · express-rate-limit · timing-safe 比较 |
 | 前端 | 原生 HTML / CSS / ES Modules（零框架）· hotkeys-js · AlloyFinger |
-| 测试 | Node.js test runner（108 个集成测试）|
+| 测试 | Node.js test runner（152 个集成测试）+ Playwright E2E（17 个）|
 | 工程化 | ESLint + Prettier + simple-git-hooks + GitHub Actions CI |
 
 ## 快速开始
@@ -103,6 +105,12 @@ docker compose logs -f
 公网团队部署（写权限门控、信任成员白名单、腾讯云清单）
 见 **[docs/public-deployment-plan.md](docs/public-deployment-plan.md)**。
 
+修订历史 + Pad 回收站（P0 数据可恢复性改造：快照、回滚、软删恢复、工程实施计划）
+见 **[docs/revision-history-and-trash.md](docs/revision-history-and-trash.md)**。
+
+性能与数据安全专项（对标高星项目的调研、实测基线、逐项修复与前后对比）
+见 **[docs/performance-and-data-security-2026-12.md](docs/performance-and-data-security-2026-12.md)**。
+
 数据持久化在 `./data` 目录（SQLite 数据库 + 上传文件）；Docker 部署时位于
 `notepad-data` 卷中。
 
@@ -121,6 +129,10 @@ docker compose logs -f
 | `MAX_STORAGE_BYTES` | `2GB` | 实例聚合存储上限（配额在 rename 前检查，被拒上传不留盘）|
 | `MAX_STORAGE_BYTES_PER_USER` | `512MB` | 按账户存储上限 |
 | `FTS_SYNC_DEBOUNCE_MS` | `1200` | 搜索索引（FTS）按 Pad 节流刷新的窗口；正文落盘仍为同步，仅索引可滞后 |
+| `TRASH_TTL_DAYS` | `30` | 回收站保留天数；超期 Pad 由小时级清理任务彻底清除（正文、附件、历史快照）|
+| `REVISION_SNAPSHOT_INTERVAL_MS` | `300000` | 修订快照最小时间间隔（5 min）|
+| `REVISION_MAX_VERSION_GAP` | `50` | 触发快照的版本差阈值（时间或版本差任一满足即落盘）|
+| `MAX_REVISIONS_PER_PAD` | `50` | 每 Pad 快照上限（首版锚点永不淘汰）|
 | `WRITE_ACCESS_MODE` | `open` | `gated` = 访客只读，需写权限才可编辑（公网部署建议）|
 | `WRITE_PASSPHRASES` | 无 | 逗号分隔的写权限口令，格式 `<phrase>[:<days>]`（省略天数用 `WRITE_GRANT_TTL_DAYS`）|
 | `WRITE_GRANT_TTL_DAYS` | `7` | 口令兑换的写权限有效期（滑动续期）|
@@ -189,13 +201,21 @@ docker compose logs -f
 
 ### Pad
 - `GET  /api/state` — 获取可访问的 Pads + 文件（加锁 Pad 的文件列表需 `X-Pad-Token`）
-- `GET  /api/search?q=<terms>` — FTS5 全文搜索（按用户可见范围过滤；加锁 Pad 需 `X-Pad-Token`，支持逗号分隔多 token）
+- `GET  /api/search?q=<terms>` — FTS5 全文搜索（**先按可见范围过滤、再截断 20 条** —— 自己的 Pad 不会被他人的结果挤掉；加锁 Pad 需 `X-Pad-Token`，支持逗号分隔多 token）。≥3 字符词为子串匹配（trigram），1–2 字符词（常见中文双字词）走 LIKE 兜底；纯数字查询命中 Pad id 时首位直达（`kind: "pad-id"`）
 - `POST /api/pads` — 创建 Pad
 - `PUT  /api/pads/:id/text` — 全量更新文本（HTTP 兜底；加锁需 header）
 - `POST /api/pads/:id/text` — 同上，供 `sendBeacon` / unload 兜底
-- `DELETE /api/pads/:id` — 删除 Pad
+- `GET  /api/pads/:id/revisions` — 修订快照元数据列表（仅管理者；不含正文）
+- `GET  /api/pads/:id/revisions/:rid` — 单条快照全文预览（仅管理者）
+- `POST /api/pads/:id/revisions/:rid/restore` — 回滚到指定快照（必传 `baseVersion`；回滚前当前状态自动留存为快照）
+- `DELETE /api/pads/:id` — 移到回收站（软删除，30 天内可恢复）
 - `POST /api/pads/:id/password` — 设置 / 修改 / 清除密码
 - `POST /api/pads/:id/unlock` — 校验密码，返回 unlock token
+
+### 回收站
+- `GET    /api/trash` — 当前用户可管理的已删 Pad 列表（含 `deletedAt` / `expiresAt`）
+- `POST   /api/trash/:id/restore` — 从回收站恢复（正文、版本、附件引用、密码全部原样保留）
+- `DELETE /api/trash/:id` — 彻底删除（物理清除正文、附件、历史快照，不可恢复）
 
 ### 文件
 - `POST   /api/upload` — multipart 上传（加锁 Pad 需 `X-Pad-Token` header，不接受 query）
@@ -221,6 +241,13 @@ docker compose logs -f
 > **信任成员白名单** 替代「永久后门口令」：管理员把指定成员标记为信任，该成员永久可写、无需口令，可按人撤销、可审计，无共享密钥泄露风险。
 > WebSocket 写路径每次 patch 复检写权限，失效发 `{ type:'write-denied' }` 并以关闭码 **4405** 关闭连接（与 4403 Pad 锁定、4001 速率超限风格一致）。
 
+### 健康探针
+
+- `GET /api/health` — **存活探针**，只看进程是否活着，不碰数据库（Docker 健康检查用它）
+- `GET /api/health/ready` — **就绪探针**，查询数据库并返回 `pads` / `files` 数量；数据库不可达，**或启动时的完整性检查未通过**时返回 503
+
+> 数据库损坏时实例不会带着坏库继续读写，而是进入**只读降级**：读请求照常，`/api` 下的写请求返回 503 `{ code: 'DB_INTEGRITY' }`，WS 补丁以关闭码 **1013** 拒绝且不应用。此时应从最近一份**校验通过**的备份恢复（`docs/DEPLOYMENT.md` §5 / §9）。
+
 ### WebSocket
 连接：`ws://host:port/?pad=<padId>`（session token 通过 Cookie 自动携带；锁定的 pad 需要连接后第一时间发 `{ type: 'auth', padToken }` 消息）
 
@@ -240,15 +267,17 @@ docker compose logs -f
 - `{ type: 'file-added' | 'file-deleted', padId, ... }` — 文件事件
 - `{ type: 'pad-created' | 'pad-updated' | 'pad-deleted', ... }` — Pad 事件
 - `{ type: 'write-denied', padId, reason }` — 写权限缺失/过期（仅 gated 模式）
-- 关闭码 **4403** — Pad 锁定 / unlock token 失效；**4001** — patch 速率超限；**4405** — 写权限缺失/过期（gated 模式）
+- 关闭码 **4403** — Pad 锁定 / unlock token 失效；**4404** — Pad 不存在或已被移入回收站；**4001** — patch 速率超限；**4405** — 写权限缺失/过期（gated 模式）；**1013** — 连接数达到上限、服务过载，或数据库完整性检查失败（实例只读降级，补丁不会被应用）
 
 ## 测试
 
 ```bash
-npm test                  # 全部测试（108 个）
+npm test                  # 全部集成测试（152 个）
 npm run typecheck         # TypeScript 严格检查
 npm run lint              # ESLint
-npm run test:e2e          # Playwright E2E（需先 npm run build）
+npm run format:check      # Prettier
+npm run test:e2e          # Playwright E2E，17 个（需先 npm run build）
+npm run bench             # 性能基准：只用于同机前后对比，不是测试、不进 CI
 ```
 
 ## 项目结构
@@ -262,12 +291,12 @@ collab-notepad/
 │   ├── types.ts           # 核心类型 + WsMessage union
 │   ├── auth/              # session.ts · password.ts
 │   ├── middlewares/        # auth.ts · security.ts · writeAccess.ts · errorHandler.ts
-│   ├── routes/            # auth · pads · files · invitations · convert · health · writeAccess（含 members）
-│   ├── services/          # padService · fileService · inviteService · convertService · writeAccessService
-│   ├── db/                # sqlite.ts (含 FTS5 schema + 触发器) · pads · files · users · invitations · writeGrants · migrate
+│   ├── routes/            # auth · pads · trash · files · invitations · convert · health · writeAccess（含 members）
+│   ├── services/          # padService · fileService · inviteService · convertService · versionService · writeAccessService
+│   ├── db/                # sqlite.ts (含 FTS5 schema + 触发器) · pads · files · revisions · users · invitations · writeGrants · migrate
 │   ├── store/             # DataStore facade
 │   ├── validators/        # Zod schemas
-│   ├── utils/             # crypto · auth · errors · file · logger
+│   ├── utils/             # crypto · auth · errors · file · logger · clientIp（反代后的客户端 IP，WS 限流用）
 │   └── ws/                # connections · broadcast · index · handlers · validate · close
 ├── public/
 │   ├── index.html
@@ -276,7 +305,9 @@ collab-notepad/
 │   │   ├── text-sync.js   # patch 同步、离线队列、图片粘贴
 │   │   ├── ws.js          # WS 客户端
 │   │   ├── server.js      # HTTP API 客户端
-│   │   ├── pads.js        # Pad 标签
+│   │   ├── pads.js        # Pad 标签（含右键菜单：历史版本 / 移到回收站）
+│   │   ├── history.js     # 修订历史 / 回收站 UI
+│   │   ├── router.js      # hash 路由（#/pad/<id> 直达 + 前进后退）
 │   │   ├── files.js       # 文件列表
 │   │   ├── search.js      # FTS5 搜索 UI
 │   │   ├── preview.js     # Markdown 预览 + TOC
@@ -293,16 +324,20 @@ collab-notepad/
 │   │   └── diff_match_patch.js   # 浏览器全局（从 node_modules 包装）
 │   └── style.css
 ├── convert-worker.js      # Worker Thread 文件转换引擎
-├── tests/                 # 集成测试（108 个，共享 harness 在 tests/helpers.js）
+├── bench/                 # 性能基准 run.js（npm run bench）
+├── tests/                 # 集成测试（152 个，共享 harness 在 tests/helpers.js）
 │   ├── identity.test.js
 │   ├── smoke.test.js
+│   ├── revision.test.js   # 修订历史（快照节流/淘汰/预览/回滚）
+│   ├── trash.test.js      # 回收站（软删零泄露/恢复完整性/TTL 清理）
 │   ├── convert.test.js
 │   ├── write-access.test.js
 │   ├── security.test.js
 │   ├── concurrency.test.js
-│   └── e2e/               # Playwright E2E
-├── scripts/               # 运维：deploy.sh（构建+健康检查+回滚）· backup.sh · sqlite-backup.js
-├── docs/                  # DEPLOYMENT.md（自托管运维手册）· competitive-analysis.md（竞品分析）· 设计文档
+│   ├── integrity.test.js  # 备份校验（含容器内暂存位置）+ 启动完整性检查/只读降级
+│   └── e2e/               # Playwright E2E（17 个）
+├── scripts/               # 运维：deploy.sh（构建+健康检查+回滚）· backup.sh（校验过的快照）· restore.sh · sqlite-backup.js
+├── docs/                  # DEPLOYMENT.md（自托管运维手册）· performance-and-data-security-2026-12.md（性能/数据安全专项）· revision-history-and-trash.md · competitive-analysis*.md（竞品分析）
 ├── Dockerfile             # 多阶段生产镜像
 ├── docker-compose.yml     # Compose + Caddy；服务级 mem_limit / cpus
 ├── Caddyfile              # 反向代理 + 自动 HTTPS

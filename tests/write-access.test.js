@@ -88,6 +88,9 @@ function writeRequests(baseUrl, cookie, padId = 1) {
     { name: 'POST /api/pads (create)', run: () => call(baseUrl, 'POST', '/api/pads', { cookie, body: {} }) },
     { name: 'POST /api/pads/:id/password', run: () => call(baseUrl, 'POST', `/api/pads/${padId}/password`, { cookie, body: { password: 'x' } }) },
     { name: 'DELETE /api/pads/:id', run: () => call(baseUrl, 'DELETE', `/api/pads/${padId}`, { cookie }) },
+    { name: 'POST /api/pads/:id/revisions/:rid/restore', run: () => call(baseUrl, 'POST', `/api/pads/${padId}/revisions/999/restore`, { cookie, body: { baseVersion: 0 } }) },
+    { name: 'POST /api/trash/:id/restore', run: () => call(baseUrl, 'POST', `/api/trash/${padId}/restore`, { cookie }) },
+    { name: 'DELETE /api/trash/:id', run: () => call(baseUrl, 'DELETE', `/api/trash/${padId}`, { cookie }) },
     { name: 'POST /api/invitations', run: () => call(baseUrl, 'POST', '/api/invitations', { cookie, body: { maxUses: 1 } }) },
     { name: 'DELETE /api/invitations/:token', run: () => call(baseUrl, 'DELETE', '/api/invitations/x', { cookie }) },
     { name: 'POST /api/convert/:fileId', run: () => call(baseUrl, 'POST', '/api/convert/missing', { cookie, body: {} }) },
@@ -118,7 +121,7 @@ test('open mode: the gate never fires (no WRITE_REQUIRED responses)', async () =
   }
 });
 
-test('gated mode blocks all 11 HTTP write paths without a grant', async () => {
+test('gated mode blocks all 14 HTTP write paths without a grant', async () => {
   const server = await startServer(GATED_ENV);
   try {
     const { cookie } = await register(server.baseUrl);

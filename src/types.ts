@@ -20,6 +20,34 @@ export interface Pad {
   createdAt: number;
   ownerUserId: string | null;
   creatorCode: string | null;
+  // Soft delete (trash): NULL = active. A soft-deleted pad keeps its row, id,
+  // version, file references and revisions so a restore is zero-migration.
+  deletedAt: number | null;
+  // Revision-throttle bookkeeping (when/which version the last snapshot was
+  // taken at). Lives on the pads row so the per-write throttle check reads the
+  // same meta row the write already touched — no second lookup on the hot path.
+  lastRevisionAt: number | null;
+  lastRevisionVersion: number;
+}
+
+// Full-body snapshot of a pad at a given text_version (revision history).
+export interface PadRevision {
+  id: number;
+  padId: number;
+  text: string;
+  textVersion: number;
+  authorCode: string | null;
+  createdAt: number;
+}
+
+// Revision metadata as returned by list endpoints — never carries `text`.
+export interface PadRevisionMeta {
+  id: number;
+  padId: number;
+  textVersion: number;
+  authorCode: string | null;
+  createdAt: number;
+  charCount: number;
 }
 
 export interface FileInfo {
@@ -155,6 +183,13 @@ export interface WsPadDeleted {
   padId: number;
 }
 
+// A pad came back from the trash. Distinct from pad-created so clients can
+// refresh their list without mis-firing "new pad" UI affordances.
+export interface WsPadRestored {
+  type: 'pad-restored';
+  pad: PadMeta;
+}
+
 export interface WsPadUpdated {
   type: 'pad-updated';
   pad: PadMeta;
@@ -201,6 +236,7 @@ export type WsMessage =
   | WsFileDeleted
   | WsPadCreated
   | WsPadDeleted
+  | WsPadRestored
   | WsPadUpdated
   | WsOnlineCount
   | WsPresence
@@ -266,6 +302,10 @@ export interface AppConfig {
   WS_PATCH_WINDOW_MS: number;
   MAX_WS_PATCHES_PER_WINDOW: number;
   FTS_SYNC_DEBOUNCE_MS: number;
+  TRASH_TTL_DAYS: number;
+  REVISION_SNAPSHOT_INTERVAL_MS: number;
+  REVISION_MAX_VERSION_GAP: number;
+  MAX_REVISIONS_PER_PAD: number;
   CONVERTIBLE_EXTS: string[];
   CONVERT_FEATURES: Record<string, boolean>;
   isProduction: boolean;
@@ -299,9 +339,36 @@ export interface DataStore {
   updatePadPassword(id: number, hash: string | null): Pad | null;
   removePad(id: number): void;
 
+  // Soft delete / trash (revision-history-and-trash.md §5.3)
+  softDeletePad(id: number, deletedAt: number): boolean;
+  restorePad(id: number): Pad | null;
+  // Trash lookups — include soft-deleted rows the regular meta queries exclude.
+  findTrashPadMetaById(id: number): (Pad & { charCount: number }) | undefined;
+  listTrashMeta(): Array<Pad & { charCount: number }>;
+  findExpiredTrash(ttlMs: number): Array<{ id: number }>;
+
+  // Revision history. One transaction: snapshot + prune to the per-pad
+  // ceiling (first-version anchor always kept) + throttle bookkeeping.
+  writeSnapshot(
+    rev: { padId: number; text: string; textVersion: number; authorCode: string | null },
+    maxPerPad: number
+  ): PadRevision;
+  listRevisions(padId: number): PadRevisionMeta[];
+  findRevision(padId: number, revisionId: number): PadRevision | undefined;
+  countRevisions(padId: number): number;
+
   // File
   findFileById(id: string): FileInfo | undefined;
   findAllFiles(): FileInfo[];
+  // Targeted lookups. `findAllFiles()` materializes EVERY row (and every pad
+  // event makes every client re-pull the list), so anything that only needs
+  // one pad's — or a known set of pads' — attachments goes through these and
+  // the idx_files_pad_id index instead.
+  findFilesByPadId(padId: number): FileInfo[];
+  findFilesByPadIds(padIds: number[]): FileInfo[];
+  // Legacy rows with no pad attribution; kept for the null-padId visibility
+  // branch in getState.
+  findFilesWithoutPad(): FileInfo[];
   createFile(info: FileInfo): FileInfo;
   sumFileBytes(ownerUserId?: string | null): number;
   removeFile(id: string): void;
@@ -332,10 +399,26 @@ export interface DataStore {
   listInvitationsByCreator(code: string | null): Invitation[];
   listGrantsByGrantee(code: string | null): AccessGrant[];
 
+  // Search. Both queries take the ids of the pads the caller may read: the
+  // relevance cap is applied in SQL, so it must come AFTER the permission
+  // filter, not before it.
+  searchPads(matchQuery: string, padIds: number[], shortTokens?: string[]): SearchRow[];
+  searchPadsLike(tokens: string[], padIds: number[]): SearchRow[];
+  getPadSearchContent(padId: number): string;
+  likeSnippet(content: string, tokens: string[]): string;
+  searchSnippet(matchQuery: string, padId?: number): string;
+
   // Persistence
   save(): void;
   flush(): Promise<void>;
   flushSync(): void;
+}
+
+/** One full-text search hit: pad id, a leading excerpt, and the pad owner. */
+export interface SearchRow {
+  id: number;
+  content: string;
+  ownerUserId: string | null;
 }
 
 // ── JSON Store ──────────────────────────────────────────────────────
@@ -367,7 +450,9 @@ import type PadService = require('./services/padService');
 import type FileService = require('./services/fileService');
 import type InviteService = require('./services/inviteService');
 import type ConvertService = require('./services/convertService');
+import type VersionServiceInstance = require('./services/versionService');
 import type WriteAccessServiceInstance = require('./services/writeAccessService');
+type VersionService = VersionServiceInstance;
 type WriteAccessService = WriteAccessServiceInstance;
 
 export interface Services {
@@ -379,6 +464,7 @@ export interface Services {
   fileService: FileService;
   inviteService: InviteService;
   convertService: ConvertService;
+  versionService: VersionService;
   writeAccessService: WriteAccessService;
 }
 

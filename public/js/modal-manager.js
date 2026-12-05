@@ -68,6 +68,12 @@ export function openModal(idOrEl) {
   modal.hidden = false;
   modal.setAttribute('role', 'dialog');
   modal.setAttribute('aria-modal', 'true');
+  // Stacked confirmations (e.g. trash purge on top of the trash modal) need
+  // the newest overlay to paint above the older one: all overlays share one
+  // z-index in CSS, and among equals DOM order decides — a modal defined
+  // EARLIER in index.html would sit UNDER the feature modal that opened it.
+  // Depth-based inline z-index makes stack order the only ordering.
+  modal.style.zIndex = String(500 + openStack.length);
   openStack.push(modal);
 }
 
@@ -75,6 +81,7 @@ export function closeModal(idOrEl) {
   const modal = resolve(idOrEl);
   if (!modal) return;
   modal.hidden = true;
+  modal.style.zIndex = '';
   const at = openStack.indexOf(modal);
   if (at !== -1) openStack.splice(at, 1);
   // Return focus to whatever opened the modal so keyboard users don't get lost.

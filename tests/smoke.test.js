@@ -703,6 +703,83 @@ test('old single-pad store migrates to multi-pad', async () => {
   }
 });
 
+// Legacy JSON → SQLite migration must leave the derived indexes consistent
+// with the data it just imported. The file-reference junction is what protects
+// an attachment from the TTL sweep, and it is rebuilt at boot — so the rebuild
+// has to run on the MIGRATED rows, not on the empty table that precedes them.
+// Otherwise the very first sweep (right after listen) deletes every attachment
+// older than FILE_TTL_HOURS that a migrated pad body still links to.
+test('legacy store.json migration keeps attachments referenced by a pad body', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'comark-notepad-migrate-refs-'));
+  const filesDir = path.join(dataDir, 'files');
+  fs.mkdirSync(filesDir, { recursive: true });
+
+  // Real file ids are 16 base64url chars; the junction resolves references by
+  // the distinct lengths of the ids currently in `files`.
+  const keptId = 'legacykept0001';
+  const keptName = `${keptId}_notes.txt`;
+  const orphanId = 'legacyorphan01';
+  const orphanName = `${orphanId}_orphan.txt`;
+  fs.writeFileSync(path.join(filesDir, keptName), 'legacy attachment\n');
+  fs.writeFileSync(path.join(filesDir, orphanName), 'orphan attachment\n');
+
+  // Both attachments predate FILE_TTL_HOURS by a wide margin, as they would on
+  // any install old enough to still carry a store.json.
+  const veryOld = Date.now() - 100 * 24 * 60 * 60 * 1000;
+  const fileRow = (id, filename, originalName, size) => ({
+    id,
+    filename,
+    originalName,
+    size,
+    mimeType: 'text/plain',
+    createdAt: veryOld,
+    ownerUserId: null,
+    padId: 1,
+  });
+  fs.writeFileSync(
+    path.join(dataDir, 'store.json'),
+    JSON.stringify({
+      pads: [
+        {
+          id: 1,
+          text: `see attachment: ![att](/api/files/${keptId})`,
+          textVersion: 3,
+          password: null,
+          createdAt: veryOld,
+          ownerUserId: null,
+          creatorCode: null,
+        },
+      ],
+      files: [
+        fileRow(keptId, keptName, 'notes.txt', 18),
+        fileRow(orphanId, orphanName, 'orphan.txt', 19),
+      ],
+    })
+  );
+
+  const server = await spawnServer({ DATA_DIR: dataDir }, { label: 'migrate-refs' });
+  try {
+    // The boot-time sweep starts right after listen and unlinks asynchronously:
+    // let it finish before asserting on what it left behind.
+    await delay(1500);
+    const state = await fetchJson(server.baseUrl, '/api/state');
+    const ids = (state.body.files || []).map((f) => f.id);
+    assert.ok(
+      ids.includes(keptId),
+      'attachment referenced by a migrated pad body must survive the boot sweep'
+    );
+    assert.ok(
+      fs.existsSync(path.join(filesDir, keptName)),
+      'referenced migrated attachment must still exist on disk'
+    );
+    // The reference protection must stay precise: an unreferenced expired
+    // attachment imported by the same migration is still collected.
+    assert.ok(!ids.includes(orphanId), 'unreferenced expired migrated file must be collected');
+  } finally {
+    await stopServer(server);
+  }
+});
+
 test('invitation lifecycle', async () => {
   const server = await startServer();
   try {
@@ -1312,6 +1389,223 @@ test('FTS search reflects edits only after the sync debounce', async () => {
   }
 });
 
+test('R8: substring search — ≥3-char tokens via MATCH, short CJK tokens via LIKE', async () => {
+  const server = await startServer({ FTS_SYNC_DEBOUNCE_MS: '80' });
+  try {
+    const padId = await ensurePublicPad(server);
+    const put = (text, baseVersion) =>
+      fetchJson(server.baseUrl, `/api/pads/${padId}/text`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, baseVersion }),
+      });
+    await put('the architecture of 架构设计 papers', 0);
+    await delay(400); // let the throttled FTS sync settle
+
+    // ≥3 chars: trigram MATCH already gives substring semantics ("arch" is
+    // the trigram sequence inside "architecture").
+    const arch = await fetchJson(server.baseUrl, '/api/search?q=arch', {
+      headers: { Origin: server.baseUrl },
+    });
+    assert.ok(
+      (arch.body.results || []).some((r) => r.id === padId),
+      'an ≥3-char prefix token must substring-match under the trigram tokenizer'
+    );
+
+    // 1–2 chars: trigram cannot represent them — the LIKE fallback must.
+    const cjk = await fetchJson(server.baseUrl, '/api/search?q=架构', {
+      headers: { Origin: server.baseUrl },
+    });
+    assert.ok(
+      (cjk.body.results || []).some((r) => r.id === padId),
+      'a 2-char CJK token must hit via the LIKE path'
+    );
+    assert.ok(
+      (cjk.body.results || []).every((r) => r.id !== null),
+      'LIKE-path results carry pad ids'
+    );
+  } finally {
+    await stopServer(server);
+  }
+});
+
+test('R8: a purely numeric query surfaces an accessible pad first (pad-id hit)', async () => {
+  const server = await startServer();
+  try {
+    const padId = await ensurePublicPad(server);
+    const hit = await fetchJson(server.baseUrl, `/api/search?q=${padId}`, {
+      headers: { Origin: server.baseUrl },
+    });
+    const results = hit.body.results || [];
+    assert.ok(results.length >= 1, 'the pad-id hit must be present');
+    assert.equal(results[0].id, padId);
+    assert.equal(results[0].kind, 'pad-id', 'the first entry is the direct pad-id hit');
+    // Inaccessible / nonexistent ids stay silent.
+    const missing = await fetchJson(server.baseUrl, '/api/search?q=99999', {
+      headers: { Origin: server.baseUrl },
+    });
+    assert.equal((missing.body.results || []).length, 0);
+  } finally {
+    await stopServer(server);
+  }
+});
+
+// The relevance cap (20) must apply to results the caller can actually open.
+// Ranking first and filtering by permission afterwards hid a user's own pads
+// whenever twenty better-ranked pads belonged to someone else — and on a
+// multi-user instance a common term makes that the normal case, not the edge.
+test('R8: search filters by permission before capping results (recall)', async () => {
+  const server = await startServer({ FTS_SYNC_DEBOUNCE_MS: '80' }, { bootstrap: false });
+  try {
+    const register = async () => {
+      const res = await fetchJson(server.baseUrl, '/api/auth/register', { method: 'POST' });
+      assert.equal(res.response.status, 200);
+      return res.response.headers.get('set-cookie').split(';')[0];
+    };
+    const createPad = async (cookie, text) => {
+      const created = await fetchJson(server.baseUrl, '/api/pads', {
+        method: 'POST',
+        headers: { Cookie: cookie },
+      });
+      assert.equal(created.response.status, 200);
+      const saved = await fetchJson(server.baseUrl, `/api/pads/${created.body.id}/text`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({ text, baseVersion: 0 }),
+      });
+      assert.equal(saved.response.status, 200);
+      return created.body.id;
+    };
+
+    // The owner holds 21 pads that mention both probe terms five times each:
+    // more frequent and shorter than the seeker's pad, they outrank it under
+    // bm25 — and as private pads they are invisible to the seeker.
+    const owner = await register();
+    for (let i = 0; i < 21; i++) {
+      await createPad(owner, `${'zanzibar 架构 '.repeat(5)}#${i}`);
+    }
+    // The seeker's own pad mentions each term exactly once, in a long body:
+    // ranked below every decoy.
+    const seeker = await register();
+    const filler = 'a long note with plenty of other words that mention nothing relevant ';
+    const myPad = await createPad(seeker, `${filler.repeat(20)} zanzibar 架构`);
+    await delay(400); // let the throttled FTS sync settle
+
+    const search = async (cookie, q) => {
+      const res = await fetchJson(server.baseUrl, `/api/search?q=${encodeURIComponent(q)}`, {
+        headers: { Cookie: cookie, Origin: server.baseUrl },
+      });
+      return (res.body.results || []).map((r) => r.id);
+    };
+    // "zanzibar" takes the FTS5 MATCH path, "架构" (2 chars) the LIKE path —
+    // both used to cap at 20 before the permission check.
+    for (const q of ['zanzibar', '架构']) {
+      const ids = await search(seeker, q);
+      assert.ok(ids.includes(myPad), `the seeker's own pad must be findable for "${q}"`);
+    }
+    // The cap itself is unchanged — it now counts results the caller can open.
+    assert.equal((await search(owner, 'zanzibar')).length, 20);
+  } finally {
+    await stopServer(server);
+  }
+});
+
+// A query that mixes a ≥3-char token (FTS5 MATCH) with a 1–2 char token (LIKE)
+// must AND the two. The short tokens are folded into the MATCH statement as
+// LIKE terms so the relevance cap stays exact; this pins that both halves
+// still filter.
+test('R8: a mixed query ANDs the MATCH term with the short LIKE term', async () => {
+  const server = await startServer({ FTS_SYNC_DEBOUNCE_MS: '80' }, { bootstrap: false });
+  try {
+    const createPad = async (text) => {
+      const created = await fetchJson(server.baseUrl, '/api/pads', { method: 'POST' });
+      assert.equal(created.response.status, 200);
+      const saved = await fetchJson(server.baseUrl, `/api/pads/${created.body.id}/text`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, baseVersion: 0 }),
+      });
+      assert.equal(saved.response.status, 200);
+      return created.body.id;
+    };
+    const both = await createPad('the architecture 架构设计 of systems');
+    const onlyLong = await createPad('the architecture of systems, no short token here');
+    const onlyShort = await createPad('架构设计 without the long token');
+    await delay(400); // let the throttled FTS sync settle
+
+    const ids = async (q) => {
+      const res = await fetchJson(server.baseUrl, `/api/search?q=${encodeURIComponent(q)}`, {
+        headers: { Origin: server.baseUrl },
+      });
+      return (res.body.results || []).map((r) => r.id);
+    };
+    // "arch" matches pads 1 and 2 under trigram; "架构" matches pads 1 and 3
+    // via LIKE; only pad 1 satisfies both.
+    assert.deepEqual((await ids('arch 架构')).sort(), [both]);
+    assert.deepEqual((await ids('architecture 架构')).sort(), [both]);
+    assert.deepEqual((await ids('arch')).sort(), [both, onlyLong].sort());
+    assert.deepEqual((await ids('架构')).sort(), [both, onlyShort].sort());
+    assert.deepEqual(await ids('architecture missingword'), []);
+  } finally {
+    await stopServer(server);
+  }
+});
+
+test('R8: fuzzy-mode filtering matches exact-mode exactly (trashed and locked pads)', async () => {
+  const server = await startServer({ ADMIN_TOKEN: 'adm9', FTS_SYNC_DEBOUNCE_MS: '80' });
+  try {
+    const reg = await fetchJson(server.baseUrl, '/api/auth/register', { method: 'POST' });
+    const cookie = reg.response.headers.get('set-cookie').split(';')[0];
+    const padA = await ensurePublicPad(server);
+    await fetchJson(server.baseUrl, `/api/pads/${padA}/text`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'visible alpha content', baseVersion: 0 }),
+    });
+    // Private pad owned by the registered user.
+    const privatePad = await fetchJson(server.baseUrl, '/api/pads', {
+      method: 'POST',
+      headers: { Cookie: cookie, Origin: server.baseUrl },
+    });
+    await fetchJson(server.baseUrl, `/api/pads/${privatePad.body.id}/text`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ text: 'bravo beta content', baseVersion: 0 }),
+    });
+    await delay(400);
+
+    // Anonymous caller: the private pad is invisible in exact AND short-token mode.
+    for (const q of ['bravo', 'be']) {
+      const res = await fetchJson(server.baseUrl, `/api/search?q=${q}`, {
+        headers: { Origin: server.baseUrl },
+      });
+      assert.ok(
+        !(res.body.results || []).some((r) => r.id === privatePad.body.id),
+        `q=${q}: a private pad must stay invisible to an anonymous caller`
+      );
+    }
+
+    // Soft-deleted pad: zero hits in both modes, no matter the token length.
+    const del = await fetchJson(server.baseUrl, `/api/pads/${privatePad.body.id}`, {
+      method: 'DELETE',
+      headers: { Cookie: cookie, Origin: server.baseUrl },
+    });
+    assert.equal(del.response.status, 200);
+    await delay(400);
+    for (const q of ['bravo', 'be']) {
+      const res = await fetchJson(server.baseUrl, `/api/search?q=${q}`, {
+        headers: { Origin: server.baseUrl },
+      });
+      assert.ok(
+        !(res.body.results || []).some((r) => r.id === privatePad.body.id),
+        `q=${q}: a soft-deleted pad must be unsearchable (both token lengths)`
+      );
+    }
+  } finally {
+    await stopServer(server);
+  }
+});
+
 test('TTL cleanup deletes expired unreferenced files but keeps pad-referenced ones', async () => {
   const Database = require('better-sqlite3');
   const server = await startServer();
@@ -1378,7 +1672,7 @@ test('TTL cleanup deletes expired unreferenced files but keeps pad-referenced on
   }
 });
 
-test('file reference junction tracks runtime edits and drops edges on pad deletion', async () => {
+test('file reference junction tracks runtime edits, freezes edges on soft delete, drops them on purge', async () => {
   const Database = require('better-sqlite3');
   // ADMIN_TOKEN must be set explicitly: pad 2 is created anonymously, so only
   // an admin may delete it (no owner, no creator code).
@@ -1438,7 +1732,9 @@ test('file reference junction tracks runtime edits and drops edges on pad deleti
     assert.deepEqual(readRefs(1), [], 'junction must drop removed references');
 
     // A second pad referencing B (a file attached to pad 1) adds a cross-pad
-    // edge; deleting the referencing pad must drop it via the pad_frd trigger.
+    // edge. Deleting the referencing pad is now a SOFT delete: the edge is
+    // deliberately frozen (attachments must survive a trash restore, AD4).
+    // Only the trash PURGE drops it — via the pad_frd trigger.
     const pad2 = await fetchJson(server.baseUrl, '/api/pads', {
       method: 'POST',
       headers: { Origin: server.baseUrl },
@@ -1459,8 +1755,18 @@ test('file reference junction tracks runtime edits and drops edges on pad deleti
     assert.equal(del.response.status, 200, JSON.stringify(del.body));
     assert.deepEqual(
       readRefs(pad2Id),
+      [fileB.id],
+      'soft-deleted pad must KEEP its reference edges (frozen for restore, AD4)'
+    );
+    const purge = await fetchJson(server.baseUrl, `/api/trash/${pad2Id}`, {
+      method: 'DELETE',
+      headers: { 'x-admin-token': 'admin123', Origin: server.baseUrl },
+    });
+    assert.equal(purge.response.status, 200, JSON.stringify(purge.body));
+    assert.deepEqual(
+      readRefs(pad2Id),
       [],
-      'deleted pad must leave no reference edges behind (pad_frd trigger)'
+      'purged pad must leave no reference edges behind (pad_frd trigger)'
     );
   } finally {
     void fileA;

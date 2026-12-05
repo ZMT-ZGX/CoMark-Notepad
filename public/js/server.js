@@ -82,6 +82,75 @@ export async function unlockPadApi(padId, password) {
   return res.json();
 }
 
+// --- Revision history & trash API ---
+
+export async function listRevisionsApi(padId) {
+  const res = await fetch(`/api/pads/${padId}/revisions`, { headers: padAuthHeaders(padId) });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || 'Failed to load revisions');
+  }
+  return res.json();
+}
+
+export async function getRevisionApi(padId, revisionId) {
+  const res = await fetch(`/api/pads/${padId}/revisions/${revisionId}`, {
+    headers: padAuthHeaders(padId),
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || 'Failed to load revision');
+  }
+  return res.json();
+}
+
+export async function restoreRevisionApi(padId, revisionId, baseVersion, wsId = state.wsId) {
+  const headers = padAuthHeaders(padId, { 'Content-Type': 'application/json' });
+  const body = { baseVersion };
+  if (wsId) body._wsId = wsId;
+  const res = await fetch(`/api/pads/${padId}/revisions/${revisionId}/restore`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || 'Restore failed');
+    err.conflict = !!data.conflict;
+    err.text = data.text;
+    err.textVersion = data.textVersion;
+    throw err;
+  }
+  return data;
+}
+
+export async function listTrashApi() {
+  const res = await fetch('/api/trash');
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || 'Failed to load trash');
+  }
+  return res.json();
+}
+
+export async function restoreTrashApi(padId) {
+  const res = await fetch(`/api/trash/${padId}/restore`, { method: 'POST' });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || 'Restore failed');
+  }
+  return res.json();
+}
+
+export async function purgeTrashApi(padId) {
+  const res = await fetch(`/api/trash/${padId}`, { method: 'DELETE' });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || 'Purge failed');
+  }
+  return res.json();
+}
+
 // --- Write-access gate API ---
 
 export async function fetchWriteStatus() {

@@ -16,6 +16,41 @@ function findAll(): FileInfo[] {
   return db.prepare('SELECT * FROM files ORDER BY created_at DESC').all().map(rowToFile);
 }
 
+// Targeted lookups. `findAll()` materializes every row of a table that grows
+// with every upload — and /api/state, which every client re-pulls on each pad
+// event, used to pay for all of them just to filter most back out. These read
+// only the rows a caller can actually use, through idx_files_pad_id. Ordering
+// matches findAll() (created_at DESC).
+function findByPadId(padId: number): FileInfo[] {
+  return sqlite
+    .prepareCached('SELECT * FROM files WHERE pad_id = ? ORDER BY created_at DESC')
+    .all(padId)
+    .map(rowToFile);
+}
+
+// The statement cache is keyed by SQL text, so the IN-list form compiles once
+// per distinct list length — bounded by MAX_PADS, the ceiling on pad ids.
+function findByPadIds(padIds: number[]): FileInfo[] {
+  if (padIds.length === 0) return [];
+  const db = sqlite.getDb();
+  const placeholders = padIds.map(() => '?').join(',');
+  return db
+    .prepare(`SELECT * FROM files WHERE pad_id IN (${placeholders}) ORDER BY created_at DESC`)
+    .all(...padIds)
+    .map(rowToFile);
+}
+
+// Rows with no pad attribution (pre-multi-pad uploads). `pad_id` is NOT NULL
+// DEFAULT 1 today, so this is normally empty; it exists for the null-padId
+// visibility branch in getState, which must keep working should such rows
+// ever be present.
+function findWithoutPad(): FileInfo[] {
+  return sqlite
+    .prepareCached('SELECT * FROM files WHERE pad_id IS NULL ORDER BY created_at DESC')
+    .all()
+    .map(rowToFile);
+}
+
 // Metadata-only count. Callers that just need a total (health check, pad
 // listing) must use this instead of findAll().length — findAll() materializes
 // every row and maps it through rowToFile.
@@ -126,6 +161,9 @@ function sumBytes(ownerUserId?: string | null): number {
 module.exports = {
   findById,
   findAll,
+  findByPadId,
+  findByPadIds,
+  findWithoutPad,
   count,
   create,
   sumBytes,

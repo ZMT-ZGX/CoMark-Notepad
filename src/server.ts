@@ -6,7 +6,7 @@ const http = require('http');
 const path = require('path');
 const QRCode = require('qrcode');
 
-const { PORT, FILE_TTL_HOURS, FILE_TTL_CHECK_INTERVAL_MS } = require('./config');
+const { PORT, FILE_TTL_HOURS, FILE_TTL_CHECK_INTERVAL_MS, TRASH_TTL_DAYS } = require('./config');
 const logger = require('./utils/logger');
 const { getLanIP, safeUnlink } = require('./utils/file');
 const db = require('./db');
@@ -21,6 +21,7 @@ const FileService = require('./services/fileService');
 const InviteService = require('./services/inviteService');
 const ConvertService = require('./services/convertService');
 const WriteAccessService = require('./services/writeAccessService');
+const VersionService = require('./services/versionService');
 
 async function start() {
   // 1. Open SQLite database (backward-compat method name from JSON store era)
@@ -40,7 +41,13 @@ async function start() {
 
   // 6. Create Service instances (DI: inject store + broadcast + connections)
   const connections = require('./ws/connections');
-  const padService = new PadService(dataStore, broadcast, connections.getPadClients);
+  const versionService = new VersionService(dataStore);
+  const padService = new PadService(
+    dataStore,
+    broadcast,
+    connections.getPadClients,
+    versionService
+  );
   const fileService = new FileService(dataStore, broadcast, padService);
   const inviteService = new InviteService(dataStore, broadcast, connections.getPadClients);
   const convertService = new ConvertService(dataStore, broadcast);
@@ -54,6 +61,7 @@ async function start() {
     inviteService,
     convertService,
     writeAccessService,
+    versionService,
   };
 
   // 6. Create Express app
@@ -102,7 +110,14 @@ async function start() {
 
   const fileTtlTimer = setInterval(
     () =>
-      cleanupExpiredFiles().catch((err: Error) => logger.warn({ err }, 'File TTL cleanup failed')),
+      cleanupExpiredFiles()
+        .then(() =>
+          // Trash TTL sweep (R6) rides the same hourly timer instead of
+          // spawning its own (AD7): one drain contract, one shutdown story.
+          // DB purge is synchronous per pad; unlink is fs.promises.
+          padService.purgeExpiredTrash(TRASH_TTL_DAYS * 86400000)
+        )
+        .catch((err: Error) => logger.warn({ err }, 'File TTL / trash cleanup failed')),
     FILE_TTL_CHECK_INTERVAL_MS
   );
   fileTtlTimer.unref?.();
@@ -181,10 +196,11 @@ async function start() {
     const currentPort = getServerPort();
     const url = `http://${lanIP}:${currentPort}`;
 
-    // Initial TTL cleanup run
-    cleanupExpiredFiles().catch((err: Error) =>
-      logger.warn({ err }, 'Initial file TTL cleanup failed')
-    );
+    // Initial TTL cleanup run (files + trash — a backdated trashed pad from a
+    // previous run is purged here, which the TTL tests exercise via restart)
+    cleanupExpiredFiles()
+      .then(() => padService.purgeExpiredTrash(TRASH_TTL_DAYS * 86400000))
+      .catch((err: Error) => logger.warn({ err }, 'Initial file TTL / trash cleanup failed'));
 
     // Startup info
     logger.info('CoMark-Notepad is running!');

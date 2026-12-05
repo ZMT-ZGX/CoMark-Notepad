@@ -93,6 +93,21 @@ CREATE TABLE IF NOT EXISTS pad_file_refs (
 CREATE INDEX IF NOT EXISTS idx_pad_file_refs_file
   ON pad_file_refs(file_id);
 
+-- Full-body snapshots of a pad, written on a throttled schedule after
+-- successful text writes (revision-history-and-trash.md §5.1). Deleting a
+-- pad physically (trash purge) cascades to its revisions; a soft-deleted
+-- pad keeps them so a restore brings back its history untouched.
+CREATE TABLE IF NOT EXISTS pad_revisions (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  pad_id        INTEGER NOT NULL REFERENCES pads(id) ON DELETE CASCADE,
+  text          TEXT NOT NULL,
+  text_version  INTEGER NOT NULL,
+  author_code   TEXT,
+  created_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pad_revisions_pad_version
+  ON pad_revisions(pad_id, text_version DESC);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS pad_search USING fts5(
   id UNINDEXED,
   title,
@@ -127,19 +142,81 @@ function ensureColumn(table: string, column: string, type: string): void {
   logger.info(`Schema migration: added ${table}.${column}`);
 }
 
+// ── Integrity ──────────────────────────────────────────────────────
+// Verdict of the boot-time check; null until open() has run it.
+let integrity: { ok: boolean; detail: string; ms: number } | null = null;
+
+/**
+ * PRAGMA quick_check on the database this process is about to serve.
+ *
+ * quick_check is integrity_check minus the index↔table count verification:
+ * the same corruption detection for a fraction of the work. (The full check
+ * belongs offline, on the finished snapshot — scripts/sqlite-backup.js.)
+ * Cost scales with database size and is paid once per boot.
+ */
+function checkIntegrity(): { ok: boolean; detail: string; ms: number } {
+  const startedAt = Date.now();
+  let detail: string;
+  try {
+    const rows = db.pragma('quick_check') as Array<Record<string, unknown>>;
+    detail = rows.map((row) => String(Object.values(row)[0])).join('; ');
+  } catch (err) {
+    detail = (err as Error).message;
+  }
+  integrity = { ok: detail === 'ok', detail, ms: Date.now() - startedAt };
+  if (!integrity.ok) {
+    logger.error(
+      { detail, ms: integrity.ms },
+      'SQLite integrity check FAILED: the database is damaged. Serving is degraded — ' +
+        '/api/health/ready reports 503 and the derived indexes were not rebuilt. ' +
+        'Restore the most recent verified backup (docs/DEPLOYMENT.md §5, ' +
+        'scripts/restore.sh) rather than keep writing to this database.'
+    );
+  }
+  return integrity;
+}
+
+/** The boot-time verdict, or null before the database has been opened. */
+function getIntegrity(): { ok: boolean; detail: string; ms: number } | null {
+  return integrity;
+}
+
 /**
  * Open SQLite database, create schema, migrate from store.json if needed.
  */
 function open(): any {
   db = new Database(SQLITE_FILE);
+  db.pragma('busy_timeout = 5000');
+
+  // Integrity before anything else touches the file. A damaged database used
+  // to be opened, migrated and indexed like a healthy one: the instance came
+  // up, /api/health said 200, reads failed at random and every write was a
+  // chance to widen the damage. The check also runs BEFORE the pragmas below
+  // on purpose: journal_mode rewrites the file header, and on a damaged header
+  // it throws — which would turn the degraded mode set up here into a boot
+  // failure before any verdict was recorded.
+  if (!checkIntegrity().ok) {
+    // Degraded, not dead: no schema migration and no derived-index rebuild on
+    // a database that cannot be trusted (both would only throw on it), and
+    // /api/health/ready answers 503 while every write path refuses (see
+    // app.ts and ws/index.ts). Liveness still says the process is up — it is.
+    return db;
+  }
+
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
-  db.pragma('busy_timeout = 5000');
   // WAL + NORMAL: a commit no longer forces a full fsync (the WAL is only
   // synced at checkpoints). A power loss may lose the most recent commits but
   // cannot corrupt the database — the standard trade for a write-heavy editor
   // where every keystroke commits.
   db.pragma('synchronous = NORMAL');
+  // Deliberately NOT set here: a larger page cache, mmap_size or an in-memory
+  // temp store. They were measured against the bench (boot / patch / state /
+  // search, three runs each) and moved nothing — this instance is a single
+  // connection over a small database, so the default 2MB cache plus the OS page
+  // cache already cover it — while costing 2–3MB of RSS. See
+  // docs/performance-and-data-security-2026-12.md (P5).
+
   // The per-update FTS trigger was removed in favour of a throttled sync
   // (every keystroke re-tokenized the whole body through the trigram
   // tokenizer). Older databases still carry the trigger, and leaving it in
@@ -149,14 +226,28 @@ function open(): any {
   // CREATE TABLE IF NOT EXISTS cannot add columns to an existing table, so
   // later additions are applied here. Idempotent — safe on every boot.
   ensureColumn('users', 'display_name', 'TEXT');
+  // Soft-delete + revision-throttle columns (revision-history-and-trash.md
+  // §5.1). NULL deleted_at = active. last_revision_* live on the pads row so
+  // the hot-path throttle check is one indexed meta read, not a second
+  // lookup into a state table.
+  ensureColumn('pads', 'deleted_at', 'INTEGER');
+  ensureColumn('pads', 'last_revision_at', 'INTEGER');
+  ensureColumn('pads', 'last_revision_version', 'INTEGER');
+
+  // Import the legacy JSON store BEFORE the derived indexes are rebuilt. Both
+  // rebuilds below are boot-time only; running them on the empty pre-migration
+  // table left the file-reference junction without a single edge for imported
+  // pads, and the TTL sweep that fires right after listen then deleted every
+  // imported attachment older than FILE_TTL_HOURS — referenced or not. (The
+  // search index dodged the same fate only because the pad_ai trigger fires on
+  // INSERT; the junction has no such trigger.)
+  migrateFromJSON();
+
   reconcileSearchIndex();
   // Lazy require: padFileRefs requires this module back for getDb(), so a
   // top-level require would be a load-order cycle. Bounded by MAX_PADS.
   require('./padFileRefs').rebuildAll();
   logger.info(`SQLite opened: ${SQLITE_FILE}`);
-
-  // Migrate from store.json if SQLite is empty and JSON exists
-  migrateFromJSON();
 
   return db;
 }
@@ -174,7 +265,12 @@ function reconcileSearchIndex(): void {
   if (padCount === 0) return;
   const rebuild = db.transaction(() => {
     db.exec('DELETE FROM pad_search');
-    db.exec("INSERT INTO pad_search(id, title, content) SELECT id, '', text FROM pads");
+    // WHERE deleted_at IS NULL: a soft-deleted pad must NOT re-enter the FTS
+    // index on reboot — this is the silent-leak regression point pinned by
+    // tests (revision-history-and-trash.md §5.3).
+    db.exec(
+      "INSERT INTO pad_search(id, title, content) SELECT id, '', text FROM pads WHERE deleted_at IS NULL"
+    );
   });
   rebuild();
 }
@@ -436,5 +532,6 @@ module.exports = {
   getDb,
   prepareCached,
   getStoreSnapshot,
+  getIntegrity,
   rowToUser,
 };

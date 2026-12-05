@@ -1,9 +1,8 @@
 import {
-  state, $, showToast, escapeHtml, getPadToken, padAuthHeaders, upsertLocalFile, removeLocalFile,
-  formatSize, timeAgo, fileIcon, isConvertible, canConvert, MAX_FILE_SIZE,
+  state, $, showToast, getPadToken, padAuthHeaders, upsertLocalFile, removeLocalFile,
+  formatSize, timeAgo, fileIcon, isConvertible, MAX_FILE_SIZE,
 } from './core.js';
 import { deleteFileApi, convertFileApi, uploadWithProgress } from './server.js';
-import { refreshPads } from './pads.js';
 import { openModal, closeModal } from './modal-manager.js';
 
 // --- Text Stats (Memos / SiYuan style) ---
@@ -60,6 +59,69 @@ export function scheduleTextStats() {
   }, 200);
 }
 
+const CONVERT_DOC = '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>';
+const CONVERT_SPIN = '<path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/>';
+const CONVERT_CHECK = '<polyline points="20 6 9 17 4 12"/>';
+const DOWNLOAD_SVG = '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>';
+const DELETE_SVG = '<polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>';
+
+function svgIcon(markup, className, strokeWidth = '2') {
+  const parsed = new DOMParser().parseFromString(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${strokeWidth}">${markup}</svg>`,
+    'image/svg+xml',
+  );
+  const svg = document.importNode(parsed.documentElement, true);
+  if (className) svg.setAttribute('class', className);
+  return svg;
+}
+
+function fileActionButton(kind, title, icons) {
+  const btn = document.createElement('button');
+  btn.className = `file-action ${kind}`;
+  btn.title = title;
+  btn.append(...icons);
+  return btn;
+}
+
+function fileIconNode(name) {
+  const icon = document.createElement('div');
+  icon.className = 'file-icon';
+  icon.textContent = fileIcon(name);
+  return icon;
+}
+
+function fileInfoNode(file, sizeLabel, isMd) {
+  const info = document.createElement('div');
+  info.className = 'file-info';
+  const name = document.createElement('div');
+  name.className = isMd ? 'file-name is-previewable' : 'file-name';
+  if (isMd) name.title = '点击预览';
+  name.textContent = file.originalName;
+  const meta = document.createElement('div');
+  meta.className = 'file-meta';
+  meta.dataset.size = sizeLabel;
+  meta.textContent = `${sizeLabel} · ${timeAgo(file.createdAt)}`;
+  info.append(name, meta);
+  return info;
+}
+
+function fileActionsNode(showConvert) {
+  const actions = document.createElement('div');
+  actions.className = 'file-actions';
+  if (showConvert) {
+    actions.append(fileActionButton('convert', '转为 Markdown', [
+      svgIcon(CONVERT_DOC, 'icon-doc'),
+      svgIcon(CONVERT_SPIN, 'icon-spinner'),
+      svgIcon(CONVERT_CHECK, 'icon-check', '2.5'),
+    ]));
+  }
+  actions.append(
+    fileActionButton('download', '下载', [svgIcon(DOWNLOAD_SVG)]),
+    fileActionButton('delete', '删除', [svgIcon(DELETE_SVG)]),
+  );
+  return actions;
+}
+
 // --- File Element Creation ---
 
 function createFileElement(file) {
@@ -71,26 +133,7 @@ function createFileElement(file) {
   const sizeLabel = formatSize(file.size);
   const showConvert = isConvertible(file.originalName) && file.size <= state.convertCapabilities.maxBytes;
   const isMd = (file.originalName || '').toLowerCase().endsWith('.md');
-  el.innerHTML = `
-    <div class="file-icon">${fileIcon(file.originalName)}</div>
-    <div class="file-info">
-      <div class="file-name${isMd ? ' is-previewable' : ''}" title="${isMd ? 'Click to preview' : ''}">${escapeHtml(file.originalName)}</div>
-      <div class="file-meta" data-size="${escapeHtml(sizeLabel)}">${sizeLabel} · ${timeAgo(file.createdAt)}</div>
-    </div>
-    <div class="file-actions">
-      ${showConvert ? `<button class="file-action convert" title="Convert to Markdown">
-        <svg class="icon-doc" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
-        <svg class="icon-spinner" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg>
-        <svg class="icon-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-      </button>` : ''}
-      <button class="file-action download" title="Download">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-      </button>
-      <button class="file-action delete" title="Delete">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
-      </button>
-    </div>
-  `;
+  el.append(fileIconNode(file.originalName), fileInfoNode(file, sizeLabel, isMd), fileActionsNode(showConvert));
 
   el.querySelector('.download').addEventListener('click', async () => {
     // Fetch with header so the unlock token never appears in the URL / logs.
@@ -110,7 +153,7 @@ function createFileElement(file) {
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (e) {
-      showToast(e.message || 'Download failed');
+      showToast(e.message || '下载失败');
     }
   });
 
@@ -129,8 +172,8 @@ function createFileElement(file) {
   if (convertBtn) {
     convertBtn.addEventListener('click', async () => {
       convertBtn.disabled = true;
-      convertBtn.title = 'Converting...';
       convertBtn.classList.add('loading');
+      convertBtn.title = '正在转换';
       try {
         const data = await convertFileApi(file.id, file.padId);
         removeLocalFile(file.id);
@@ -138,15 +181,15 @@ function createFileElement(file) {
         removeFileFromList(file.id);
         addFileToList(data, true);
         updateFilesEmpty();
-        showToast(`Converted: ${data.originalName}`);
+        showToast(`已转换 ${data.originalName}`);
         convertBtn.classList.remove('loading');
         convertBtn.classList.add('success');
-        convertBtn.title = 'Already converted';
+        convertBtn.title = '已经转换过';
       } catch (e) {
         showToast(e.message);
         convertBtn.classList.remove('loading');
         convertBtn.disabled = false;
-        convertBtn.title = 'Convert to Markdown';
+        convertBtn.title = '转为 Markdown';
       }
     });
   }
@@ -154,9 +197,9 @@ function createFileElement(file) {
   el.querySelector('.delete').addEventListener('click', async () => {
     const { showConfirmModal } = await import('./modals.js');
     showConfirmModal(
-      'Delete file?',
-      `Permanently delete “${file.originalName}”?`,
-      'Delete',
+      '删除这个文件？',
+      `会永久删除「${file.originalName}」。`,
+      '删除',
       async () => {
         try {
           await deleteFileApi(file.id, file.padId);
@@ -361,26 +404,41 @@ export function initFileUpload() {
   });
 }
 
+function uploadConfirmItem(file) {
+  const isLarge = file.size > MAX_FILE_SIZE;
+  const canCv = isConvertible(file.name) && file.size <= state.convertCapabilities.maxBytes;
+  const item = document.createElement('div');
+  item.className = 'upload-confirm-item';
+  if (isLarge) item.style.opacity = '0.5';
+  const icon = document.createElement('div');
+  icon.className = 'file-icon';
+  icon.textContent = fileIcon(file.name);
+  const name = document.createElement('span');
+  name.className = 'upload-confirm-name';
+  name.title = file.name;
+  name.textContent = file.name;
+  item.append(icon, name);
+  if (canCv && !isLarge) item.append(uploadBadge('可转 Markdown', ''));
+  if (isLarge) item.append(uploadBadge('太大了', ' warn'));
+  return item;
+}
+
+function uploadBadge(text, extraClass) {
+  const badge = document.createElement('span');
+  badge.className = `upload-confirm-badge${extraClass}`;
+  badge.textContent = text;
+  return badge;
+}
+
 // --- Upload Confirm Modal ---
 
 function showUploadConfirm(files) {
   const modal = $('#upload-confirm-modal');
   const list = $('#upload-confirm-list');
-  list.innerHTML = '';
+  list.replaceChildren();
 
   for (const file of files) {
-    const isLarge = file.size > MAX_FILE_SIZE;
-    const canCv = isConvertible(file.name) && file.size <= state.convertCapabilities.maxBytes;
-    const item = document.createElement('div');
-    item.className = 'upload-confirm-item';
-    if (isLarge) item.style.opacity = '0.5';
-    item.innerHTML = `
-      <div class="file-icon">${fileIcon(file.name)}</div>
-      <span class="upload-confirm-name" title="${escapeHtml(file.name)}">${escapeHtml(file.name)}</span>
-      ${canCv && !isLarge ? `<span class="upload-confirm-badge">→ Markdown</span>` : ''}
-      ${isLarge ? '<span class="upload-confirm-badge warn">Too large</span>' : ''}
-    `;
-    list.appendChild(item);
+    list.appendChild(uploadConfirmItem(file));
   }
 
   openModal(modal);
@@ -410,7 +468,7 @@ async function processUploadQueue(queue) {
   const progressText = progress.querySelector('.progress-text');
   progress.hidden = false;
   progressFill.style.width = '0%';
-  progressText.textContent = `Uploading 0/${queue.length}...`;
+  progressText.textContent = `正在上传 0/${queue.length}`;
   failedUploads = [];
   const retryBtn = progress.querySelector('.upload-retry-btn');
   if (retryBtn) retryBtn.remove();
@@ -424,14 +482,14 @@ async function processUploadQueue(queue) {
       const ok = await uploadFile(file, shouldConvert, (filePercent) => {
         const overall = Math.round(((completed + filePercent / 100) / queue.length) * 100);
         progressFill.style.width = `${overall}%`;
-        progressText.textContent = `Uploading ${completed}/${queue.length}...`;
+        progressText.textContent = `正在上传 ${completed}/${queue.length}`;
       });
       if (!ok) failedUploads.push({ file, shouldConvert });
       completed++;
       progressFill.style.width = `${Math.round((completed / queue.length) * 100)}%`;
       progressText.textContent = completed < queue.length
-        ? `Uploading ${completed}/${queue.length}...`
-        : `Uploaded ${queue.length} file${queue.length !== 1 ? 's' : ''}`;
+        ? `正在上传 ${completed}/${queue.length}`
+        : `已上传 ${queue.length} 个文件`;
     }
   }
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queue.length) }, () => worker()));
@@ -470,13 +528,13 @@ async function uploadFile(file, shouldConvert = false, onProgress) {
     upsertLocalFile(uploadedFile);
     addFileToList(uploadedFile, true);
     updateFilesEmpty();
-    showToast(`Uploaded: ${file.name}`, 'success');
+    showToast(`已上传 ${file.name}`, 'success');
 
     if (shouldConvert && isConvertible(uploadedFile.originalName) && uploadedFile.size <= state.convertCapabilities.maxBytes) {
       const convertBtn = document.querySelector(`#files-list [data-id="${uploadedFile.id}"] .convert`);
       if (convertBtn) {
         convertBtn.disabled = true;
-        convertBtn.title = 'Converting...';
+        convertBtn.title = '正在转换';
         convertBtn.classList.add('loading');
       }
       try {
@@ -486,18 +544,18 @@ async function uploadFile(file, shouldConvert = false, onProgress) {
         removeFileFromList(uploadedFile.id);
         addFileToList(data, true);
         updateFilesEmpty();
-        showToast(`Converted: ${data.originalName}`);
+        showToast(`已转换 ${data.originalName}`);
         if (convertBtn) {
           convertBtn.classList.remove('loading');
           convertBtn.classList.add('success');
-          convertBtn.title = 'Already converted';
+          convertBtn.title = '已经转换过';
         }
       } catch (e) {
-        showToast(`Convert failed: ${e.message}`);
+        showToast(`转换失败：${e.message}`);
         if (convertBtn) {
           convertBtn.classList.remove('loading');
           convertBtn.disabled = false;
-          convertBtn.title = 'Convert to Markdown';
+          convertBtn.title = '转为 Markdown';
         }
       }
     }

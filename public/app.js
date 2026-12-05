@@ -22,6 +22,8 @@ import { initSearch } from './js/search.js';
 import { initWriteAccess } from './js/write-access.js';
 import { initPresence } from './js/presence.js';
 import { initPreview } from './js/preview.js';
+import { initHistory } from './js/history.js';
+import { initRouter, applyRoute } from './js/router.js';
 
 // --- Mobile detection ---
 function updateMobileClass() {
@@ -78,6 +80,8 @@ async function init() {
   initWriteAccess();
   initPresence();
   initPreview();
+  initHistory();
+  initRouter();
   const reconnectBtn = $('#reconnect-now');
   if (reconnectBtn) reconnectBtn.addEventListener('click', reconnectNow);
 
@@ -89,9 +93,14 @@ async function init() {
   // 4404 "Pad not found", so stay deliberately offline until a pad exists —
   // switchPad() connects the moment the first one is created.
   await refreshPads();
-  await loadPadContent();
-  if (state.pads.some((p) => p.id === state.currentPadId)) {
-    connectWS();
+  // Hash routing (R7): honor #/pad/<id> / #/trash before the default load so
+  // a shared link lands directly on the right pad without a double load.
+  const routed = applyRoute();
+  if (!routed) {
+    await loadPadContent();
+    if (state.pads.some((p) => p.id === state.currentPadId)) {
+      connectWS();
+    }
   }
 }
 

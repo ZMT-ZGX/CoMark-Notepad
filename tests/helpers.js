@@ -119,13 +119,13 @@ function spawnServer(extraEnv = {}, { label = 'notepad', timeoutMs = 5000 } = {}
 }
 
 /**
- * SIGINT the child (SIGKILL fallback after 1s), then remove the temp data
- * dir. Safe to call on an already-exited child.
+ * SIGINT the child (SIGKILL fallback after 1s). Safe to call on an
+ * already-exited child. Resolves once the process wrapper is gone.
  */
-async function stopServer(server) {
-  const { child, dataDir } = server;
+function terminateServer(server) {
+  const { child } = server;
 
-  await new Promise((resolve) => {
+  return new Promise((resolve) => {
     if (child.exitCode !== null) {
       resolve();
       return;
@@ -142,8 +142,38 @@ async function stopServer(server) {
 
     child.kill('SIGINT');
   });
-
-  fs.rmSync(dataDir, { recursive: true, force: true });
 }
 
-module.exports = { PROJECT_DIR, installOriginFetch, getPristineFetch, spawnServer, stopServer };
+/**
+ * Stop the server, then remove the temp data dir.
+ */
+async function stopServer(server) {
+  await terminateServer(server);
+  fs.rmSync(server.dataDir, { recursive: true, force: true });
+}
+
+/**
+ * Stop the server but KEEP its temp data dir — for tests that boot the same
+ * database again (backdating a row, snapshotting it, damaging a page). The
+ * caller owns the cleanup.
+ *
+ * A graceful shutdown checkpoints the WAL and removes the -wal file when the
+ * last connection closes; wait for that, so the database file the test is
+ * about to inspect is complete rather than mid-checkpoint.
+ */
+async function stopServerKeepData(server) {
+  await terminateServer(server);
+  const wal = path.join(server.dataDir, 'store.db-wal');
+  for (let i = 0; i < 60 && fs.existsSync(wal); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+module.exports = {
+  PROJECT_DIR,
+  installOriginFetch,
+  getPristineFetch,
+  spawnServer,
+  stopServer,
+  stopServerKeepData,
+};

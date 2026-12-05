@@ -68,6 +68,22 @@ const MAX_WS_PATCHES_PER_WINDOW = parsePositiveInt(process.env.MAX_WS_PATCHES_PE
 // every edit (durability is unchanged); only the expensive trigram re-tokenize
 // is deferred, so a keystroke burst costs one reindex instead of one per char.
 const FTS_SYNC_DEBOUNCE_MS = parsePositiveInt(process.env.FTS_SYNC_DEBOUNCE_MS, 1200);
+// ── Revision history & trash (revision-history-and-trash.md §5.10) ──
+// How long a soft-deleted pad is kept recoverable in the trash before the
+// cleanup sweep purges it physically. Default 30 days.
+const TRASH_TTL_DAYS = parsePositiveInt(process.env.TRASH_TTL_DAYS, 30);
+// Snapshot throttle: a revision is written after a successful text write only
+// when at least INTERVAL ms passed since the previous snapshot, OR the version
+// counter moved by at least GAP — a long low-frequency session still gets
+// periodic restore points, a rapid burst still gets one per GAP versions.
+const REVISION_SNAPSHOT_INTERVAL_MS = parsePositiveInt(
+  process.env.REVISION_SNAPSHOT_INTERVAL_MS,
+  5 * 60 * 1000
+);
+const REVISION_MAX_VERSION_GAP = parsePositiveInt(process.env.REVISION_MAX_VERSION_GAP, 50);
+// Per-pad revision ceiling; the oldest snapshots are pruned (the first-anchor
+// revision is always kept). Storage bound ≈ MAX_PADS × (MAX + 2) × body size.
+const MAX_REVISIONS_PER_PAD = parsePositiveInt(process.env.MAX_REVISIONS_PER_PAD, 50);
 // Number of reverse-proxy hops to trust for X-Forwarded-For. Single source of
 // truth for `app.set('trust proxy', ...)`; app.ts must read it from here rather
 // than process.env so a malformed value falls back instead of silently
@@ -271,6 +287,10 @@ module.exports = {
   WS_PATCH_WINDOW_MS,
   MAX_WS_PATCHES_PER_WINDOW,
   FTS_SYNC_DEBOUNCE_MS,
+  TRASH_TTL_DAYS,
+  REVISION_SNAPSHOT_INTERVAL_MS,
+  REVISION_MAX_VERSION_GAP,
+  MAX_REVISIONS_PER_PAD,
   TRUST_PROXY_HOPS,
   CONVERTIBLE_EXTS,
   CONVERT_FEATURES,

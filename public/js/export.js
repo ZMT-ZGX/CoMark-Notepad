@@ -14,7 +14,7 @@ const UNLOAD_BODY_MAX = 60_000;
 
 export function exportMarkdown() {
   const text = textarea().value;
-  if (!text.trim()) { showToast('Nothing to export'); return; }
+  if (!text.trim()) { showToast('没有可导出的内容'); return; }
   const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
   const a = document.createElement('a');
   const url = URL.createObjectURL(blob);
@@ -22,7 +22,7 @@ export function exportMarkdown() {
   a.download = `pad-${state.currentPadId}.md`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-  showToast('Exported!', 'success');
+  showToast('已导出', 'success');
 }
 
 export function initExport() {

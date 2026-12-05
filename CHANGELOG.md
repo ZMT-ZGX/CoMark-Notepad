@@ -2,7 +2,52 @@
 
 All notable changes to this project are documented in this file. Versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.4.0] - 2026-12-05
+
+> 为了什么：一次发版落地两件事 —— **数据可恢复性**（修订历史 + Pad 回收站）与**性能 / 数据安全专项**（对标高星项目 → 实测 → 修复）。MINOR 版本：新增用户可见功能，无破坏性协议变更。门禁：集成测试 **152/152**、E2E **17/17**、`npm audit` **0**。
+>
+> **部署者注意的四点**：① 启动时数据库完整性检查不过 → 实例进入只读降级（`/api/health/ready` 503、写请求 503 `DB_INTEGRITY`）；② `backup.sh` 现在校验快照，可能以退出码 1 / 2 失败 —— 这是它第一次真正告诉你备份是坏的；③ `TRUST_PROXY_HOPS` 对 WebSocket 连接上限同样生效；④ **升级后请手动跑一次 `./scripts/backup.sh`**：此前的版本在容器里根本执行不了，修复后的脚本只做过等价验证，没有在真实容器里跑过。处置见 `docs/DEPLOYMENT.md` §5 / §9。
+
+### 性能与数据安全专项（对标调研 → 实测 → 修复）
+
+> 为了什么：公网多用户部署下「不丢数据、不被绕过」的问题。本轮先调研同类高星项目（AFFiNE / Memos / Joplin / SiYuan / Outline / TriliumNext / Docmost / Etherpad / HedgeDoc / SilverBullet / Rustpad 等 14 个：星数快照 + 一手源码证据），再用新增的基准脚本把「哪里真的慢」量出来，然后逐项修 —— 每个结论都落到实测数字或源码行号。全文（调研、基线、逐项证据、前后对比、review 记录）见 `docs/performance-and-data-security-2026-12.md`。新增 14 例集成测试（138 → **152/152**），每例先跑红再修复。
+
+**数据安全**
+
+1. **反向代理后面「每 IP 10 个 WS 连接」塌缩成全站 10 个（S1）** — WS 握手走原生 HTTP `upgrade` 事件、不经过 Express，`TRUST_PROXY_HOPS` 对它从不生效：项目自带的 Caddy 部署形态下，**第 11 个并发客户端被 `1013` 拒绝**。新增 `src/utils/clientIp.ts`：按「信任 N 跳」取 `X-Forwarded-For` 从右数第 N 个地址，头里地址数不足即视为不可信（回退 socket 地址）；IPv6 复用 `express-rate-limit` 的 `ipKeyGenerator` 归一到 /56，与 HTTP 限流同一口径。回归 4 例。
+2. **旧版 `store.json` 迁移后，被正文引用的附件会被启动清理删掉（S2）** — 文件引用边（`pad_file_refs`）在迁移**之前**重建，此时 `pads` 表还是空的，迁移完成后没有再刷一次；随后首轮 TTL 清理把这些「早已过期」的旧附件连行带文件删除，不可恢复。`migrateFromJSON()` 移到两个派生索引重建之前。回归 1 例。
+3. **回收站里的 Pad 占用 `MAX_PADS` 配额（S3）** — 删满 50 个之后界面上一个 Pad 都没有，却无法新建，直到 30 天后过期。`count()` 只统计 `deleted_at IS NULL`；上限对活跃 Pad 依然生效。回归 1 例。
+4. **搜索先截断再过滤权限（S8）** — SQL 里 `ORDER BY bm25 LIMIT 20`，路由层随后才做 `canAccessPad`：多用户实例上自己的 Pad 可能被他人的结果挤出前 20。改为把「可访问且已解锁」的 Pad 集合与短词 LIKE 条件下推进 SQL，**权限过滤先于截断**；拼接逻辑收进 `padService.search`，路由瘦成一行。代价是搜索 p50 +0.25–0.4 ms（p95 / p99 未变差）。回归 2 例。
+5. **备份：脚本在容器里跑不起来，跑起来也从未被校验（S10 / S5）** — 同一根链条上的两层问题，外层是实施末期才发现的。
+   - **跑不起来（S10）** — `backup.sh` 把校验脚本 `docker cp` 进容器 `/tmp/` 再执行；而 Node 的 `require` 是从**脚本所在目录**向上找依赖的，从 `/tmp` 看不到 `/app/node_modules`，第一步就以 `Cannot find module 'better-sqlite3'` 失败。自 v1.2.0 引入起一直如此，`deploy.sh` 把它降级成一行 `warning: backup failed, continuing` —— 也就是说**标准 Docker 部署下此前从未有过可用的备份**（v1.2.5 的恢复演练是在宿主机直跑脚本的，绕过了这一步）。现在脚本暂存在数据卷 `/app/data/backups/` 下（位于 `/app` 之下所以依赖可解析；以 appuser 身份写入所以清理得掉），并加了 `EXIT` trap —— 校验现在会失败，而失败不该把整份快照留在数据卷里。
+   - **没被校验（S5）** — `scripts/sqlite-backup.js` 生成快照后只打印一行 ok，一个页损坏的快照要到恢复那天才发现（实测：旧脚本对损坏的库照样报 ok）。现在快照会被重新打开跑完整的 `PRAGMA integrity_check`，`files` 表逐行与附件目录比对：快照损坏 → 退出码 1；线上库仍引用而磁盘上缺失 → 退出码 2；快照之后被用户正常删除的文件只提示、不失败（回查线上库区分，拿不到线上句柄时按最坏情况处理）。
+   - 回归 5 例（`tests/integrity.test.js`）。**修复后的 `backup.sh` 没有在真实容器里验证过**（开发机没有 Docker）：测试钉住的是它依赖的机制与暂存位置契约，升级后请手动跑一次并确认退出码为 0。
+6. **启动不检查数据库完整性（S6）** — 现在启动先跑 `PRAGMA quick_check`（实测约 0.2 ms/MB），不过则进入**只读降级**：跳过迁移与索引重建、`/api/health/ready` 503、写请求 503 `{ code: 'DB_INTEGRITY' }`、WS 补丁以 `1013` 关闭且不应用，读请求照常。带着坏库继续读写只会扩大损坏面，而存活探针对此毫无察觉。回归 1 例。
+7. **两处直接 `ws.close()`（S4）** — 设密码后踢出其他端、吊销邀请后断连，两处绕过了 `safeClose()` 且外面套着空 `catch`。已改；并在 `eslint.config.mjs` 加 `no-restricted-syntax` 规则，把这条 AGENTS.md 里的约束变成机器强制（pre-commit 的 lint-staged + CI），`src/ws/close.ts` 是唯一豁免 —— 规则写在文档里仍被违反了两次。
+8. **吊销令牌落库失败被静默吞掉（S7）** — 退出登录时 SQLite 写失败只在内存里生效，重启后该令牌重新生效。现在记 `logger.warn` 并明说后果。
+9. **依赖安全公告（S9）** — `npm audit` 17 项（2 critical / 5 high / 10 moderate）→ **0**。运行时相关的几条都正对着本项目赖以防护的机制：`proxy-addr` IP 伪造（critical，正是 `TRUST_PROXY_HOPS` 的解析器）、`ws` 自动 pong 内存耗尽、`adm-zip` 解压炸弹防护可被绕过等 7 条、`body-parser` DoS、`zod` 内存耗尽。`npm audit fix`（不带 `--force`），`better-sqlite3` / `esbuild` 原生构建产物未动。
+
+**性能（先量后改）**
+
+10. **`GET /api/state` −60%** — 1 万条文件行时 p50 7.81 → **3.10 ms**、p95 10.90 → **4.32 ms**、p99 13.55 → **5.38 ms**，响应体逐字节不变。原先物化**全部**文件行再逐个按权限过滤；现在先算出「可访问且已解锁」的 Pad 集合，再走 `idx_files_pad_id` 只取这些 Pad 的文件（`findFilesByPadId` / `findFilesByPadIds` / `findWithoutPad`）。`fileService.clearFiles` 与 `padService.purgePadPhysically` 的同类全表扫描一并收口。
+11. **基准脚本 `npm run bench`（P1）** — 新增 `bench/run.js`（零新依赖）：起真实服务进程，语料在停机时直接种入 SQLite，输入由固定种子生成。覆盖 boot / 击键（1 / 10 / 90KB）/ 快照 / 扇出 / state / 搜索。它不是测试、不进 CI（绝对数值依赖机器），用途是**同机前后对比**；写它时踩到的三个会让数字悄悄失真的坑已写进头注释。
+12. **修订快照合并为单事务（P3）** — INSERT + 裁剪 + 节流账本一次提交；正文缓存里的账本在**提交之后**才同步（原先在事务内，COMMIT 失败会让缓存领先于库，下一次写入因此跳过本该补上的快照）。`maybeSnapshot` 改为尽力而为：快照失败不应让一次已提交的编辑收不到 ack。延迟无可测变化 —— 保留它为的是一致性。
+13. **广播只编码一次（P4）** — 每帧 `Buffer.from(JSON.stringify(...))` 一次再发给各连接；`{ binary: false }` 不可省，否则浏览器收到的是 `Blob`。端到端测不出差别，隔离微基准下单次 90KB × 24 接收端的编码开销 0.04–0.09 → 0.002–0.019 ms。
+14. **量过之后没有改的** — SQLite `cache_size` / `mmap_size` / `temp_store`（对标 SiYuan 的做法）实测无收益且常驻内存多 2–3 MB，已回退。**不换语言重写**：击键往返 p50 0.10–0.19 ms，瓶颈不在运行时；重新评估的四个可判定触发条件写在专项文档 §5.4。
+15. **文档与测试基建** — 新增 `tests/integrity.test.js`（备份校验、校验脚本在容器内的暂存位置、只读降级）、`tests/helpers.js` 增 `stopServerKeepData`；`docs/DEPLOYMENT.md`（就绪探针的完整性语义、校验过的备份与退出码表、两条排障行）、`.env.example`、README、AGENTS.md 同步。另修正一条过时的 E2E 断言：界面已中文化，而 `password.spec.ts` 仍断言英文文案（来自未提交的前端改动，非本轮引入，但会让 CI 的 e2e 任务失败）。
+
+### 修订历史 + Pad 回收站（P0 数据可恢复性改造）
+
+> 为了什么：公网多用户部署下唯一「出事不可逆」的缺口——`pads` 表只有单行 `text`，`deletePad` 是硬删，一次误删或错误覆盖就是永久数据丢失，`backup.sh` 全库快照粒度太粗。本特性落地工程实施文档 `docs/revision-history-and-trash.md`（含内嵌 Spec §4 行为契约）：R1–R8 八组需求、新增 22 例集成测试（全量 **138/138**），既有回归零下降。
+
+1. **修订快照（R1）** — 新增 `pad_revisions` 全量快照表（`db/revisions.ts`），写路径挂 `versionService.maybeSnapshot`：距上次快照 ≥ `REVISION_SNAPSHOT_INTERVAL_MS`（默认 5 min）**或**版本差 ≥ `REVISION_MAX_VERSION_GAP`（默认 50）即落盘，二者任一满足；建 Pad 即写首版锚点（回滚到「最开始」永远存在）；每 Pad 上限 `MAX_REVISIONS_PER_PAD`（默认 50），淘汰最旧但**首版锚点永不淘汰**；节流账本（`last_revision_at/version`）放 pads 行，热路径零额外查询，快照落盘后同步回写 bodyCache 防 throttle 早触发。
+2. **修订列表 / 预览 / 回滚（R2/R3）** — `GET /revisions`（元数据 + charCount，**永不含正文**）、`GET /revisions/:rid`（单条全文预览，跨 Pad revision id 一律 404）、`POST /revisions/:rid/restore`（回滚）。回滚协议：必传 `baseVersion`（缺失 400、不符 409 且**零副作用**——不改正文不写快照），回滚前强制留存当前状态快照、回滚后再写一条（可回看可再撤销），版本走正常 `text_version + 1` 并广播 `text-update`。权限对齐设密码：`canManagePad`（owner/creator/admin），受邀成员不可自行回滚（AD6）。加锁 Pad 全链路挂 `padUnlock`。
+3. **软删除 + 回收站（R4/R5）** — `DELETE /api/pads/:id` 语义改为软删（`pads.deleted_at`）：显式删 FTS 行（触发器只覆盖物理删，漏删即搜索泄露）、**保留** `pad_file_refs` 附件引用与全部快照（AD4：恢复后附件立即可用）、清 unlock token（恢复后需重新解锁）、断 WS（4404）并广播 `pad-deleted`、写删除前最终快照。新增 `/api/trash` 三端点：列表（含 `expiresAt`，仅显示可管理者）、恢复（`pad-restored` 新 WS 帧 + 全量状态广播；活跃 Pad → 409 `not-in-trash`）、彻底删除（物理删行 + 触发器清 FTS/refs + 快照级联 + 附件异步 unlink）。恢复完整性有测试钉住：正文 SHA256、`textVersion`、密码保护逐项相等。
+4. **TTL 清理（R6）** — 回收站超期（`TRASH_TTL_DAYS` 默认 30 天）由**既有文件 TTL 小时级定时器顺带执行**（AD7：不新增定时器，关停顺序契约不变）；DB 清理同步、磁盘 unlink 全走 `fs.promises`；启动即跑一轮（测试用 backdate 验证）。软删期间附件不参与 TTL 回收（引用边冻结）。
+5. **搜索增强（R8）** — `/api/search` 双路径混合：≥3 字符词走 FTS5 MATCH（trigram 分词下短语天然子串匹配，`"arch"` 命中 `architecture`——实测 trigram 下 FTS5 前缀语法 `"tok*"` **静默匹配空集**，实施文档 §5.9 的原方案不成立，故不引入）；1–2 字符词（典型中文双字词「架构」）trigram 无法表示，改 LIKE 扫 `pad_search`（≤ MAX_PADS 全扫，代价可忽略），混合查询对 MATCH 候选做 LIKE 后过滤，多词 AND 语义跨路径保留；纯数字 `q` 命中可访问 Pad 时首位直达（`kind:'pad-id'`）。两条路径共用同一逐结果权限链（`canAccessPad` + unlock token 门禁）与 U+E000/E001 snippet 管道（LIKE 路径手工构造同格式 snippet）。
+6. **hash 路由（R7）** — 新增 `public/js/router.js`（纯前端零依赖）：`#/pad/<id>` 刷新直达、切 Pad 推历史记录、浏览器前进/后退跨 Pad 导航、`#/trash` 直开回收站、非法 hash 静默回退并清栈；无 hash 旧链接行为不变（AD11：URL 是唯一事实源，不写 localStorage）。循环安全靠 `switchPad` 幂等早退 + 同值 hash 赋值不触发 `hashchange`，无需 suppress 标志。
+7. **前端** — `history.js`（修订列表/快照预览/回滚 + 回收站列表/恢复/彻底删除，按需拉取不进全局 state）、Pad 标签右键/长按菜单改双项（历史版本 / 移到回收站）、移除「最后一个 Pad 不可删」纯客户端硬阻断（与服务端语义对齐）、回滚成功后 drop 该 Pad 本地同步状态再重拉（防止 pending patch 在新基线上重放已回滚内容）、`pad-restored` 到端处理、搜索结果支持 pad-id 直达标记。顺手修两个弹窗层真实缺陷：`modal-manager` 按栈深动态 z-index（此前后定义的弹窗永远盖住先开的确认弹窗，堆叠确认不可点）；新增 `.revision-preview[hidden]` 覆盖（作者 `display:flex` 压过 UA `[hidden]`）。
+8. **门控与配置** — 新增 3 条 HTTP 写路径全部过 `requireWriteAccess`，gated 清单测试 11 → **14 HTTP**（+1 WS 不变 = 15）；`tests/write-access.test.js` 无 grant 调用回滚/恢复/彻底删除均 403 `WRITE_REQUIRED`。新增环境变量 `TRASH_TTL_DAYS` / `REVISION_SNAPSHOT_INTERVAL_MS` / `REVISION_MAX_VERSION_GAP` / `MAX_REVISIONS_PER_PAD`（`src/config.ts` 统一解析，`.env.example` + README 同步）。
 
 ### 修复
 

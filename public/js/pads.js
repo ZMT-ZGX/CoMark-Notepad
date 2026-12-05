@@ -3,6 +3,8 @@ import { fetchState, fetchPadContent, createPadApi, deletePadApi } from './serve
 import { renderFilesList, updateTextStats } from './files.js';
 import { connectWS } from './ws.js';
 import { showUnlockModal, showConfirmModal } from './modals.js';
+import { syncHashForPad } from './router.js';
+import { showRevisionModal } from './history.js';
 
 // --- Pad Tabs ---
 
@@ -16,14 +18,14 @@ export function renderPadTabs() {
     btn.dataset.testid = `pad-tab-${pad.id}`;
     if (pad.hasPassword) btn.classList.add('locked');
     btn.textContent = label || pad.id;
-    btn.title = pad.hasPassword ? `Pad ${pad.id} (locked)` : `Pad ${pad.id}`;
+    btn.title = pad.hasPassword ? `手记 ${pad.id}（已上锁）` : `手记 ${pad.id}`;
     btn.addEventListener('click', () => {
       if (state.longPressed) { state.longPressed = false; return; }
       switchPad(pad.id);
     });
     btn.addEventListener('contextmenu', (e) => {
       e.preventDefault();
-      showDeletePadMenu(pad.id);
+      showPadContextMenu(pad.id, e.clientX, e.clientY);
     });
     // Long-press for mobile (no right-click)
     let longPressTimer;
@@ -31,7 +33,8 @@ export function renderPadTabs() {
       state.longPressed = false;
       longPressTimer = setTimeout(() => {
         state.longPressed = true;
-        showDeletePadMenu(pad.id);
+        const rect = btn.getBoundingClientRect();
+        showPadContextMenu(pad.id, rect.left, rect.bottom);
       }, 600);
     }, { passive: true });
     btn.addEventListener('touchend', () => {
@@ -60,7 +63,7 @@ export function renderPadTabs() {
   addBtn.className = 'pad-add-btn';
   addBtn.dataset.testid = 'new-pad';
   addBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>';
-  addBtn.title = 'New pad';
+  addBtn.title = '新建手记';
   addBtn.addEventListener('click', createPad);
   container.appendChild(addBtn);
 }
@@ -89,6 +92,9 @@ export async function switchPad(padId) {
 
   await loadPadContent();
   connectWS();
+  // URL reflects the pad (R7): pushes a history entry on user-initiated
+  // switches; the back/forward-driven path is a no-op here (hash matches).
+  syncHashForPad(padId);
 }
 
 export async function createPad() {
@@ -196,17 +202,69 @@ export function initLockButton() {
   });
 }
 
-// --- Delete Pad ---
+// --- Pad context menu (history / trash) ---
 
-async function showDeletePadMenu(padId) {
-  if (state.pads.length <= 1) {
-    showToast('Cannot delete the last pad');
-    return;
+let contextMenuEl = null;
+let contextMenuDismiss = null;
+
+function closePadContextMenu() {
+  if (contextMenuEl) {
+    contextMenuEl.remove();
+    contextMenuEl = null;
+    document.removeEventListener('click', contextMenuDismiss, true);
+    document.removeEventListener('keydown', contextMenuDismiss, true);
+    document.removeEventListener('scroll', contextMenuDismiss, true);
+    window.removeEventListener('resize', contextMenuDismiss);
+    contextMenuDismiss = null;
   }
+}
+
+function showPadContextMenu(padId, x, y) {
+  closePadContextMenu();
+  contextMenuEl = document.createElement('div');
+  contextMenuEl.className = 'pad-context-menu';
+  contextMenuEl.innerHTML = `
+    <button type="button" class="pad-context-item" data-action="history">历史版本</button>
+    <button type="button" class="pad-context-item pad-context-danger" data-action="trash">移到回收站</button>`;
+  document.body.appendChild(contextMenuEl);
+  // Keep the menu inside the viewport.
+  const menuRect = contextMenuEl.getBoundingClientRect();
+  const left = Math.min(x, window.innerWidth - menuRect.width - 8);
+  const top = Math.min(y, window.innerHeight - menuRect.height - 8);
+  contextMenuEl.style.left = `${Math.max(4, left)}px`;
+  contextMenuEl.style.top = `${Math.max(4, top)}px`;
+
+  contextMenuEl.addEventListener('click', (e) => {
+    const item = e.target.closest('.pad-context-item');
+    if (!item) return;
+    const action = item.dataset.action;
+    closePadContextMenu();
+    if (action === 'history') showRevisionModal(padId);
+    else if (action === 'trash') showTrashPadConfirm(padId);
+  });
+  // Dismiss on any outside click / Esc / scroll / resize; capture phase so it
+  // wins over other handlers. One dismiss closure removes all of its listeners.
+  contextMenuDismiss = (e) => {
+    if (e.type === 'keydown' && e.key !== 'Escape') return;
+    if (e.type === 'click' && contextMenuEl && contextMenuEl.contains(e.target)) return;
+    closePadContextMenu();
+  };
+  setTimeout(() => {
+    if (!contextMenuEl) return;
+    document.addEventListener('click', contextMenuDismiss, true);
+    document.addEventListener('keydown', contextMenuDismiss, true);
+    document.addEventListener('scroll', contextMenuDismiss, true);
+    window.addEventListener('resize', contextMenuDismiss);
+  });
+}
+
+// --- Trash Pad (soft delete) ---
+
+async function showTrashPadConfirm(padId) {
   showConfirmModal(
-    `Delete Pad ${padId}?`,
-    'This will permanently delete the pad and its content.',
-    'Delete',
+    `把 Pad ${padId} 移到回收站？`,
+    '删除后可在回收站中恢复；超过保留期才会被彻底清除。',
+    '移到回收站',
     async () => {
       try {
         await deletePadApi(padId);
@@ -220,10 +278,14 @@ async function showDeletePadMenu(padId) {
             state.currentPadId = nextPad.id;
             await loadPadContent();
             connectWS();
+            syncHashForPad(nextPad.id);
+          } else {
+            // Zero pads left: the URL must stop naming the trashed pad.
+            history.replaceState(null, '', location.pathname + location.search);
           }
         }
         await refreshPads();
-        showToast(`Deleted pad ${padId}`);
+        showToast(`Pad ${padId} 已移到回收站`);
       } catch (e) {
         showToast(e.message);
       }

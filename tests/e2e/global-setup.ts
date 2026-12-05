@@ -32,7 +32,9 @@ export default async function globalSetup() {
     if (!res.ok) throw new Error(`bootstrap pad failed: ${res.status}`);
   });
   await page.reload();
-  await page.waitForSelector('#status.online', { timeout: 10000 });
+  // The status dot is display:none in the current header design, so waiting
+  // for VISIBILITY would time out — the class flip is the signal, not layout.
+  await page.waitForSelector('#status.online', { state: 'attached', timeout: 10000 });
 
   // Save the session cookie + localStorage
   await context.storageState({ path: join(stateDir, 'state.json') });

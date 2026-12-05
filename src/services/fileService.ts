@@ -447,7 +447,8 @@ class FileService {
     // the wipe to the caller's own files (plus unowned legacy ones). Letting
     // any authenticated identity clear the whole pad turned one registration
     // into a way to destroy every other user's uploads.
-    let toDelete = this.store.findAllFiles().filter((f) => f.padId === padId);
+    // Targeted lookup: only this pad's rows, not every file in the instance.
+    let toDelete = this.store.findFilesByPadId(padId);
     if (padIsPublic && !isAdminUser) {
       toDelete = toDelete.filter((f) => !f.ownerUserId || f.ownerUserId === userId);
     }

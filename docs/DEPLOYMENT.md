@@ -46,7 +46,7 @@ docker compose logs -f
 # 容器健康状态（Docker 每 30s 探测一次）
 docker inspect --format '{{.State.Health.Status}}' comark-notepad
 
-# 就绪探针：确认数据库可访问
+# 就绪探针：确认数据库可访问、且通过了启动时的完整性检查
 docker compose exec comark-notepad wget -qO- http://localhost:8000/api/health/ready
 
 # 从公网验证（应返回 200）
@@ -58,6 +58,7 @@ curl -i https://notepad.example.com/api/health
 - `/api/health` ——**存活探针**，只看进程是否活着，**不碰数据库**。Docker 连续失败会重启容器，
   因此它故意不查询 SQLite，避免进程因一次繁忙的 checkpoint 而被误杀。
 - `/api/health/ready` ——**就绪探针**，会查数据库并返回 `pads` / `files` 数量；数据库不可用时返回 503。
+  启动时的数据库完整性检查未通过时同样返回 503（`database integrity check failed`）。
   `scripts/deploy.sh` 用它判断新版本是否可用。
 
 > 注意：`/api/health` 早期版本曾返回 `pads`/`files` 字段，现已移到 `/api/health/ready`。
@@ -109,6 +110,30 @@ docker compose up -d --no-deps comark-notepad
 脚本通过 SQLite 的 backup API 取快照，**而不是 `cp store.db`**——服务运行时数据库旁有
 `store.db-wal`，直接拷贝主文件可能拿到半个 checkpoint 的损坏数据。
 
+**快照是经过校验的**（`scripts/sqlite-backup.js`）。一个存在但从未被校验的备份，与一个已损坏的
+备份，要到恢复那一刻才分得出来——那是最糟糕的发现时机。所以快照生成后会重新打开**快照文件**跑
+完整的 `PRAGMA integrity_check`，并把快照里的每一行 `files` 与即将被打包的附件目录逐一比对。
+任一环节不通过，脚本以非零码退出，整次备份失败，cron 日志里一眼可见：
+
+| 退出码 | 含义 | 处置 |
+|---|---|---|
+| 0 | 快照完整，它引用的附件都在磁盘上 | 无 |
+| 1 | 快照无法生成，或未通过完整性检查 | 库已损坏：按 §9「`database integrity check failed`」处理 |
+| 2 | 快照完好，但线上库仍引用的附件在磁盘上丢失 | 检查数据卷；从上一份成功的备份补齐，或确认可舍弃后删除对应记录 |
+
+> 快照生成之后、检查附件之前被用户**正常删除**的文件不算丢失（线上库已不再引用它），脚本只提示
+> 一行、不失败——否则偶尔一次并发删除就会让当天的备份无故报错。
+
+> **升级到 v1.4.0 之后，请手动跑一次 `./scripts/backup.sh`，确认退出码为 0、`backups/` 下出现当天的
+> `.db` 与 `-files.tgz`。** 此前的版本里，校验脚本被拷进容器的 `/tmp/` 再执行，而 Node 是从**脚本所在
+> 目录**向上找依赖的，从那里看不到 `/app/node_modules`——脚本以 `Cannot find module 'better-sqlite3'`
+> 失败，`deploy.sh` 则把这次失败降级成一行 `warning: backup failed, continuing`。换句话说，在这套
+> Docker 部署下备份此前从未成功过。v1.4.0 把校验脚本改为暂存在数据卷里（`/app/data/backups/`：
+> 位于 `/app` 之下所以依赖可解析；以应用用户身份写入所以清理得掉），并保证失败时不会把整份快照
+> 留在数据卷里。这个修复只做过等价验证，**没有在真实容器里跑过**——所以需要你亲自确认一次。
+> 任何一次失败都会清掉本次暂存的文件；只有校验通过的备份才会被拷到宿主机，`backups/` 里不会有
+> 「半份」备份。
+
 ### 恢复
 
 首选脚本（自动停机 → 恢复库与文件 → 清理 WAL → 重启）：
@@ -152,6 +177,10 @@ docker compose start comark-notepad
 
 > 演练教训（已写进脚本）：快照先落在数据卷的 `data/backups/` 里，必须**拷出到宿主机备份目录**
 > 之后才敢对卷做任何破坏性操作——`backup.sh` 已含这一步，`restore.sh` 则要求备份目录独立于数据卷。
+
+> **后记（2026-12，v1.4.0）**：那次演练是在宿主机直跑 `sqlite-backup.js` 的，没有经过 `backup.sh`
+> 在容器内的路径——而那条路径从 v1.2.0 起就一直以 `Cannot find module` 失败，直到 v1.4.0 才被发现并
+> 修复（见上文「升级到 v1.4.0 之后」）。教训是：演练要走运维实际会敲的那条命令。
 
 公网上线前请照此在**自己的部署环境**重跑一次：备份一份 → 停机 → `./scripts/restore.sh` → 核对
 正文/文件/搜索 → 确认无误。cron 定时与异地拷贝（备份目录同步到另一台机器/对象存储）属运营侧配置，
@@ -253,8 +282,11 @@ docker compose logs comark-notepad | grep -i 'heap\|oom'
 
 | 现象 | 原因与处理 |
 |---|---|
+| `/api/health/ready` 返回 503，日志有 `SQLite integrity check FAILED` | 数据库损坏。实例进入**只读降级**：读照常、所有写请求返回 503（`DB_INTEGRITY`）、WS 补丁被拒（关闭码 1013），不再往坏库里写。**不要重启硬扛**——重启不会修复；按 §5 从最近一份**校验通过**的备份恢复 |
+| 备份日志出现 `Cannot find module 'better-sqlite3'`；或 `deploy.sh` 每次都打印 `backup failed, continuing` | v1.4.0 之前校验脚本被拷到容器 `/tmp/` 下，Node 从脚本所在目录找不到依赖，容器内备份从未成功。升级；升级后手动跑一次 `./scripts/backup.sh` 确认退出码 0 |
+| 反向代理后面全站最多只有 10 个并发连接，第 11 个被拒（WS 关闭码 1013） | v1.4.0 之前 WebSocket 握手不读取代理头，所有连接都算作代理自己。升级，并确认 `TRUST_PROXY_HOPS=1` |
 | 登录后无反应 / 反复回登录态 | `PUBLIC_ORIGIN` 是 `http://` 但站点是 https，或反之。Cookie 带 `Secure`，必须 https；启动日志会有告警 |
-| 所有人共用一个限流额度 | `TRUST_PROXY_HOPS` 为 0。设为 1（反代一跳） |
+| 所有人共用一个限流额度 | `TRUST_PROXY_HOPS` 为 0。设为 1（反代一跳）；HTTP 限流与每 IP 的 WebSocket 上限都依赖它 |
 | 容器反复重启 | 看 `docker compose logs`。存活探针不查库，所以重启通常是进程崩溃（如 OOM，ExitCode 137） |
 | 上传大文件被拒 | Caddyfile 的 `request_body.max_size` 需 ≥ `CONVERT_MAX_BYTES`（默认 100MB） |
 | 转换时报「Too many conversions」 | 并发达 `CONVERT_MAX_CONCURRENT` 上限，属正常限流，稍后重试或调大并发 |

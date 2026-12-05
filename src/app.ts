@@ -6,7 +6,7 @@ const rateLimit = require('express-rate-limit');
 const path = require('path');
 const { JSON_BODY_LIMIT, TRUST_PROXY_HOPS } = require('./config');
 const { authenticate } = require('./middlewares/auth');
-const { extractPadTokens, hasValidUnlockToken } = require('./middlewares/security');
+const { extractPadTokens } = require('./middlewares/security');
 const errorHandler = require('./middlewares/errorHandler');
 const { mountRoutes } = require('./routes');
 const logger = require('./utils/logger');
@@ -17,6 +17,7 @@ function createApp(
   getPadClients: (padId: number) => Set<any> | undefined
 ) {
   const app = express();
+  const { padService } = services;
   app.set('trust proxy', TRUST_PROXY_HOPS);
   app.disable('x-powered-by');
 
@@ -118,46 +119,32 @@ function createApp(
   // Authenticate (sets req.userId, never blocks)
   app.use(authenticate);
 
-  // Full-text search (FTS5) — scoped to pads the current user can access
+  // Read-only while the database is damaged. db/sqlite.ts refuses to migrate
+  // or re-index a database that failed its boot-time integrity check and the
+  // readiness probe reports 503; this closes the other half — writes. SQLite
+  // advises against writing to a corrupted database, and anything accepted
+  // meanwhile is lost the moment the operator restores a backup anyway. Reads
+  // stay up so the damage can be inspected.
+  app.use('/api', (req: any, res: any, next: any) => {
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next();
+    const integrity = services.db.databaseIntegrity?.();
+    if (integrity && !integrity.ok) {
+      return res.status(503).json({
+        error: 'Database integrity check failed: the instance is read-only until it is restored',
+        code: 'DB_INTEGRITY',
+      });
+    }
+    next();
+  });
+
+  // Full-text search (FTS5) — scoped to pads the current user can access.
+  // Tokenization, the MATCH / LIKE split, snippets and the permission filter
+  // live in padService.search (routes never touch `db` directly).
   app.get('/api/search', (req: any, res: any, next: any) => {
     try {
-      const raw = String(req.query.q || '')
-        .trim()
-        .slice(0, 200);
-      if (!raw) return res.json({ results: [] });
-      // Build MATCH query: wrap each token in quotes for phrase search,
-      // AND them together so multi-term narrows results.
-      const tokens = raw
-        .split(/\s+/)
-        .filter(Boolean)
-        .map((t) => `"${t.replace(/"/g, '""')}"`)
-        .join(' AND ');
-      const db = services.db;
-      const { padService } = services;
-      const unlockTokens = extractPadTokens(req);
-      const rows = db.searchPads(tokens);
-      // Pad metadata (owner / creator / password) is enough for the
-      // invitation-grant check in canAccessPad — loading the full row would
-      // pull every matching pad body into memory just to gate a snippet.
-      const results = rows
-        .map((r: any) => {
-          const pad = db.pads.findByIdMeta(r.id);
-          if (!pad || !padService.canAccessPad(req.userId, pad)) return null;
-          // Password-protected pads: their body must not leak through search
-          // unless the requester has unlocked THIS pad for THIS request. A
-          // public pad with a password is still "accessible" (canAccessPad
-          // returns true for public pads) but its content stays gated.
-          // Header only — a query param would land in access logs / proxy logs.
-          // Multiple tokens may be comma-separated (one per unlocked pad).
-          if (pad.password && !hasValidUnlockToken(padService, unlockTokens, pad.id)) return null;
-          return {
-            id: r.id,
-            content: r.content,
-            snippet: db.searchSnippet(tokens, r.id),
-          };
-        })
-        .filter(Boolean);
-      res.json({ results });
+      res.json({
+        results: padService.search(req.userId, req.query.q, extractPadTokens(req)),
+      });
     } catch (e) {
       next(e);
     }

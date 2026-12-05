@@ -192,6 +192,12 @@ export function connectWS() {
       case 'pad-deleted':
         refreshPads();
         break;
+      case 'pad-restored':
+        // A pad came back from the trash (possibly restored by a peer):
+        // re-fetch state so it reappears in the tab bar.
+        refreshPads();
+        showToast(`Pad #${msg.pad?.id ?? ''} 已从回收站恢复`);
+        break;
     }
   };
 
@@ -214,7 +220,7 @@ export function connectWS() {
       return;
     }
     if (e.code === 4401) { showToast('No access to this pad', 'error'); refreshPads(); return; }
-    if (e.code === 4404) { showToast('Pad not found', 'error'); refreshPads(); return; }
+    if (e.code === 4404) { showToast('该 Pad 已被移到回收站或不存在', 'error'); refreshPads(); return; }
     if (e.code === 4405) {
       // Write access required / expired — prompt for a passphrase, do not
       // auto-reconnect (the reconnect loop would just hit the same gate).

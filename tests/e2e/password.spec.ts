@@ -49,9 +49,10 @@ test.describe('Pad password protection', () => {
     await page.locator('#password-confirm').fill('different');
     await page.click('[data-testid="password-confirm-btn"]');
 
-    // Error should be visible
+    // Error should be visible. The UI copy is Chinese ("the two passwords do
+    // not match"); the assertion tracks the shipped text, as the other specs do.
     await expect(page.locator('#password-error')).toBeVisible();
-    await expect(page.locator('#password-error')).toContainText('do not match');
+    await expect(page.locator('#password-error')).toContainText('两次口令不一致');
   });
 
   test('locked pad requires unlock from another user', async ({ browser }) => {

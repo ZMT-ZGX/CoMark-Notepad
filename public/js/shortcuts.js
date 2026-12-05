@@ -166,17 +166,17 @@ export function initShortcuts(hotkeysFn) {
 function showShortcutsHelp() {
   const mod = navigator.platform?.includes('Mac') ? '⌘' : 'Ctrl';
   const shortcuts = [
-    [`${mod}+N`, 'New pad'],
-    [`${mod}+S`, 'Save (force sync)'],
-    [`${mod}+E`, 'Export Markdown'],
-    [`${mod}+I`, 'Invite / Redeem'],
-    [`${mod}+L`, 'Set password'],
-    [`${mod}+U`, 'Upload file'],
-    [`${mod}+F`, 'Search files'],
-    [`${mod}+1-9`, 'Switch pad'],
-    [`${mod}+,`, 'Toggle theme'],
-    [`${mod}+K`, 'Show shortcuts'],
-    ['Esc', 'Close modals'],
+    [`${mod}+N`, '新建手记'],
+    [`${mod}+S`, '立即同步'],
+    [`${mod}+E`, '导出 Markdown'],
+    [`${mod}+I`, '邀请'],
+    [`${mod}+L`, '设置口令'],
+    [`${mod}+U`, '上传文件'],
+    [`${mod}+F`, '搜索文件'],
+    [`${mod}+1-9`, '切换手记'],
+    [`${mod}+,`, '切换主题'],
+    [`${mod}+K`, '查看快捷键'],
+    ['Esc', '关闭弹窗'],
   ];
   const html = shortcuts
     .map(([key, desc]) => `<b>${key}</b>  ${desc}`)

@@ -10,6 +10,7 @@
  */
 
 const revokedTokens = new Map() as Map<string, number>; // token -> expiresAt (epoch seconds)
+const logger = require('../utils/logger');
 
 function set(token: string, expiresAtEpoch: number): void {
   revokedTokens.set(token, expiresAtEpoch);
@@ -23,7 +24,16 @@ function set(token: string, expiresAtEpoch: number): void {
         expiresAtEpoch
       );
     }
-  } catch {}
+  } catch (err) {
+    // The in-memory blocklist still covers this process, but a token whose
+    // revocation never reached disk is valid again after the next restart — a
+    // logout that silently undoes itself. That is a security regression, not a
+    // transient nuisance, so it must be visible. (Never log the token itself.)
+    logger.warn(
+      { err },
+      'Failed to persist a revoked session token; it will be valid again after a restart'
+    );
+  }
 }
 
 function has(token: string): boolean {

@@ -25,19 +25,19 @@ export function showPasswordModal(mode) {
   currentInput.value = '';
 
   if (mode === 'set') {
-    title.textContent = 'Set Password';
-    desc.textContent = 'Enter a password to protect this pad';
+    title.textContent = '设置口令';
+    desc.textContent = '设一个口令，别人打开这份手记时需要它。';
     currentInput.hidden = true;
     confirmInput.hidden = false;
-    confirmBtn.textContent = 'Set Password';
+    confirmBtn.textContent = '设置口令';
     confirmBtn.className = 'modal-btn confirm';
   } else if (mode === 'change') {
-    title.textContent = 'Change Password';
-    desc.textContent = 'Enter a new password, or leave empty to remove';
+    title.textContent = '修改口令';
+    desc.textContent = '输入新口令。留空则取消口令。';
     currentInput.hidden = false;
-    currentInput.placeholder = 'Current password (if unlock expired)';
+    currentInput.placeholder = '当前口令（如果解锁已过期）';
     confirmInput.hidden = false;
-    confirmBtn.textContent = 'Update';
+    confirmBtn.textContent = '更新';
     confirmBtn.className = 'modal-btn confirm';
   }
 
@@ -59,7 +59,7 @@ export function initPasswordModal() {
     const error = $('#password-error');
 
     if (password && password !== confirm) {
-      error.textContent = 'Passwords do not match';
+      error.textContent = '两次口令不一致';
       error.hidden = false;
       return;
     }
@@ -71,7 +71,7 @@ export function initPasswordModal() {
 
       hidePasswordModal();
       await refreshPads();
-      showToast(password ? 'Password set' : 'Password removed');
+      showToast(password ? '已设置口令' : '已取消口令');
     } catch (e) {
       error.textContent = e.message;
       error.hidden = false;
@@ -118,7 +118,7 @@ export function initUnlockModal() {
       connectWS();
       renderPadTabs();
       updateLockButton();
-      showToast('Unlocked');
+      showToast('已解锁');
     } catch (e) {
       error.textContent = e.message;
       error.hidden = false;

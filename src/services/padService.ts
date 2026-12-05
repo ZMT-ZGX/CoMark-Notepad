@@ -6,7 +6,9 @@ import type {
   UnlockTokenEntry,
   CoMarkWebSocket,
   Pad,
+  PadRevisionMeta,
   FileInfo,
+  SearchRow,
 } from '../types';
 const path = require('path');
 const logger = require('../utils/logger');
@@ -16,17 +18,21 @@ const {
   ForbiddenError,
   BadRequestError,
   UnauthorizedError,
+  AppError,
 } = require('../utils/errors');
 const { canAccessPad, canAccessFile, canManagePad } = require('../utils/auth');
 const { hashPassword, verifyPassword } = require('../auth/password');
 const { generateId } = require('../utils/crypto');
 const { safeUnlink } = require('../utils/file');
-const { MAX_PADS, UNLOCK_TOKEN_TTL_MS } = require('../config');
+const { safeClose } = require('../ws/close');
+const { MAX_PADS, UNLOCK_TOKEN_TTL_MS, TRASH_TTL_DAYS } = require('../config');
+import type VersionService = require('./versionService');
 
 class PadService {
   store: DataStore;
   broadcast: Broadcast;
   getPadClients: ((padId: number) => Set<CoMarkWebSocket> | undefined) | null;
+  versionService: VersionService;
   unlockTokens: Map<string, UnlockTokenEntry>;
   unlockCleanupTimer: ReturnType<typeof setInterval>;
   // Reuse a single diff-match-patch instance across applyPatch calls to
@@ -37,11 +43,13 @@ class PadService {
   constructor(
     store: DataStore,
     broadcast: Broadcast,
-    getPadClients: ((padId: number) => Set<CoMarkWebSocket> | undefined) | null = null
+    getPadClients: ((padId: number) => Set<CoMarkWebSocket> | undefined) | null = null,
+    versionService: VersionService
   ) {
     this.store = store;
     this.broadcast = broadcast;
     this.getPadClients = getPadClients;
+    this.versionService = versionService;
     this.dmp = new DiffMatchPatch();
     this.patchReceipts = new Map();
     this.unlockTokens = new Map();
@@ -124,33 +132,103 @@ class PadService {
     // bodies, and every pad-created/updated/deleted broadcast makes every
     // connected client re-request this endpoint.
     const pads = this.store.findAllPadMeta();
-    const files = this.store.findAllFiles();
     const accessiblePads = pads.filter((p) => canAccessPad(userId, p, hasGrantFn));
     // Password-protected pads: hide file metadata until the pad is unlocked
     // for this request. canAccessPad still returns true for public-but-locked
     // pads (so they show in the sidebar with hasPassword), but their file
     // names/ids must not leak without a valid unlock token.
-    const unlockedPadIds = new Set(
-      accessiblePads
-        .filter((p) => !p.password || unlockTokens.some((t) => this.isValidUnlockToken(t, p.id)))
-        .map((p) => p.id)
-    );
-    const accessibleFiles = files.filter((f) => {
-      // A file with no padId can't belong to a locked pad, so there's no token
-      // leak risk — gate only by access (legacy / orphan files stay visible).
-      if (f.padId == null) {
-        return canAccessFile(userId, f, this.store.findPadById.bind(this.store), hasGrantFn);
-      }
-      // Pad-scoped files: hide them unless the owning pad is unlocked, so a
-      // password-protected pad's file names/ids don't leak before unlock.
-      if (!unlockedPadIds.has(f.padId)) return false;
-      return canAccessFile(userId, f, this.store.findPadById.bind(this.store), hasGrantFn);
-    });
+    const unlockedPadIds = accessiblePads
+      .filter((p) => !p.password || unlockTokens.some((t) => this.isValidUnlockToken(t, p.id)))
+      .map((p) => p.id);
+
+    // A pad-scoped file is visible only when its pad is accessible AND
+    // unlocked, so the query starts from that pad set instead of materializing
+    // every file row and discarding most of it. /api/state is re-pulled by
+    // every connected client on every pad event, which made the full scan the
+    // hottest read in the instance (bench: "state" — 7.8 ms p50 at 10k rows,
+    // of which 80% were invisible to the caller). Files with no pad
+    // attribution are the one exception: ownership gates them alone.
+    const candidates = [
+      ...this.store.findFilesByPadIds(unlockedPadIds),
+      ...this.store.findFilesWithoutPad(),
+    ].sort((a, b) => b.createdAt - a.createdAt); // the order findAll() gave
+
+    const files = candidates.filter((f) => this.canAccessFile(userId, f));
     return {
       pads: accessiblePads.map((p) => this.padMeta(p)),
-      files: accessibleFiles,
+      files,
       userCode: userId || null,
     };
+  }
+
+  /**
+   * Full-text search over the pads the caller may read (R8).
+   *
+   * Tokens of ≥3 unicode chars go through FTS5 MATCH (trigram already gives
+   * substring semantics; FTS5 prefix syntax matches NOTHING under trigram).
+   * Tokens of 1–2 chars (common 2-char CJK words) cannot be represented by
+   * trigram and filter via LIKE. Snippets use the U+E000/U+E001 delimiters the
+   * client escapes and re-wraps — never raw HTML.
+   *
+   * The candidate pad set is resolved BEFORE the queries run: both queries cap
+   * at 20 results in SQL, and a cap that precedes the permission filter hides
+   * a user's own pads whenever twenty better-ranked pads belong to someone
+   * else. With the id filter in the query the cap counts only results the
+   * caller can actually open.
+   */
+  search(
+    userId: string | null,
+    rawQuery: string,
+    unlockTokens: string[] = []
+  ): Array<{ id: number; kind?: string; content?: string; snippet?: string }> {
+    const raw = String(rawQuery || '')
+      .trim()
+      .slice(0, 200);
+    if (!raw) return [];
+    const results: Array<{ id: number; kind?: string; content?: string; snippet?: string }> = [];
+
+    // A purely numeric query that names an accessible pad surfaces that pad
+    // first (direct hit). Existence of an accessible pad is no secret —
+    // /api/state already lists it (locked pads included, with hasPassword) —
+    // and the entry carries no body content.
+    if (/^\d+$/.test(raw)) {
+      const pad = this.store.findPadMetaById(Number(raw));
+      if (pad && this.canAccessPad(userId, pad)) results.push({ id: pad.id, kind: 'pad-id' });
+    }
+
+    // Accessible AND unlocked for this request. A public pad with a password
+    // is "accessible" (it shows in the sidebar with hasPassword) but its body
+    // must not leak through search without a valid unlock token.
+    const padIds = this.store
+      .findAllPadMeta()
+      .filter((pad) => this.canAccessPad(userId, pad))
+      .filter(
+        (pad) => !pad.password || unlockTokens.some((t) => this.isValidUnlockToken(t, pad.id))
+      )
+      .map((pad) => pad.id);
+    if (padIds.length === 0) return results;
+
+    const words = raw.split(/\s+/).filter(Boolean);
+    const long = words.filter((w) => Array.from(w).length >= 3);
+    const short = words.filter((w) => Array.from(w).length < 3);
+
+    let rows: SearchRow[];
+    let matchQuery = '';
+    if (long.length > 0) {
+      // Each token as a quoted phrase, ANDed so multi-term narrows results.
+      matchQuery = long.map((t) => `"${t.replace(/"/g, '""')}"`).join(' AND ');
+      rows = this.store.searchPads(matchQuery, padIds, short);
+    } else {
+      rows = this.store.searchPadsLike(short, padIds);
+    }
+    for (const r of rows) {
+      const snippet =
+        long.length > 0
+          ? this.store.searchSnippet(matchQuery, r.id)
+          : this.store.likeSnippet(this.store.getPadSearchContent(r.id), short);
+      results.push({ id: r.id, content: r.content, snippet });
+    }
+    return results;
   }
 
   // Returns a result object so callers (ws/index.ts) can distinguish success
@@ -241,6 +319,9 @@ class PadService {
       logger.warn('applyPatch: updatePadText returned null', { padId });
       return { ok: false, pad };
     }
+    // Throttled revision snapshot (R1). Reads only meta the write already
+    // returned; a snapshot fires at most once per interval/version-gap.
+    this.versionService.maybeSnapshot(updated, userId);
 
     if (operationId) {
       this.patchReceipts.set(operationId, { padId, expires: Date.now() + 24 * 60 * 60 * 1000 });
@@ -306,6 +387,8 @@ class PadService {
 
     const updated = this.store.updatePadText(padId, text);
     if (!updated) throw NotFoundError('Pad not found');
+    // Throttled revision snapshot (R1) — same contract as the patch path.
+    this.versionService.maybeSnapshot(updated, userId);
     this.broadcast.toPad(
       padId,
       {
@@ -327,6 +410,10 @@ class PadService {
       ownerUserId: userId || null,
       creatorCode: userId || null,
     });
+    // First-version anchor (R1): every pad starts with a revision at
+    // textVersion 0, so "roll back to the very beginning" always exists and
+    // the throttle bookkeeping starts from a known point.
+    this.versionService.forceSnapshot(pad, userId || null);
     this.broadcast.toAll({ type: 'pad-created', pad: this.padMeta(pad) });
     return pad;
   }
@@ -375,9 +462,9 @@ class PadService {
       if (clients) {
         for (const ws of Array.from(clients) as CoMarkWebSocket[]) {
           if (excludeWsId && ws.clientId === excludeWsId) continue;
-          try {
-            ws.close(4403, 'Pad locked');
-          } catch {}
+          // safeClose, never ws.close (AGENTS.md): a reason over 123 bytes
+          // makes `ws` throw synchronously, with no net below it here.
+          safeClose(ws, 4403, 'Pad locked');
         }
       }
     }
@@ -386,6 +473,15 @@ class PadService {
     return { ok: true, hasPassword: !!updated.password, token: newToken };
   }
 
+  /**
+   * Soft delete (R4): the pad moves to the trash instead of being destroyed.
+   *
+   * Everything destructive about the old hard delete is deferred to the trash
+   * purge: file rows, disk unlinks, FTS cleanup via the `pad_ad` trigger and
+   * file-reference edges via `pad_frd` all happen at PURGE time now. A
+   * soft-deleted pad keeps its row, id, version, attachments and revision
+   * history so a restore is byte-identical (R5).
+   */
   async deletePad(userId: string | null, isAdminUser: boolean, padId: number) {
     const pad = this.store.findPadById(padId);
     if (!pad) throw NotFoundError('Pad not found');
@@ -397,16 +493,160 @@ class PadService {
     // Zero pads is a valid state: a fresh install no longer seeds a public
     // Pad #1, so there is nothing that must be kept alive.
 
+    // Final snapshot (R4): the trash holds the exact pre-delete body, so a
+    // restored pad carries its last state in the history panel too.
+    this.versionService.forceSnapshot(pad, userId);
+
+    this.store.softDeletePad(padId, Date.now());
+
+    // Unlock tokens are cleared on trash: a restored pad must be re-unlocked
+    // (§5.3 — tokens do not survive the trash round-trip).
     for (const [token, entry] of this.unlockTokens) {
       if (entry.padId === padId) this.unlockTokens.delete(token);
     }
 
-    // Remove file DB rows first, then the pad row. Disk unlinks run last
-    // (concurrently via fs.promises) so a crash between DB and disk leaves
-    // orphan files (harmless) rather than orphan DB rows pointing to missing
-    // files. Broadcast file-deleted before pad-deleted so clients still
-    // connected to the pad can process the event.
-    const filesToDelete = this.store.findAllFiles().filter((f) => f.padId === padId);
+    this.broadcast.toAll({ type: 'pad-deleted', padId });
+    return { ok: true, trashed: true };
+  }
+
+  // ── Revision history (R1-R3) ───────────────────────────────────────
+
+  /** Authorize + list revision metadata (never bodies). */
+  private async requireManageablePad(
+    userId: string | null,
+    isAdminUser: boolean,
+    padId: number
+  ): Promise<Pad> {
+    const pad = this.store.findPadMetaById(padId);
+    if (!pad) throw NotFoundError('Pad not found');
+    if (!this.canManagePad(userId, isAdminUser, pad)) {
+      throw ForbiddenError('Access denied');
+    }
+    return pad;
+  }
+
+  private withAuthorNames<T extends { authorCode: string | null }>(
+    rows: T[]
+  ): Array<T & { authorName: string | null }> {
+    const names = new Map<string, string | null>();
+    return rows.map((row) => {
+      let authorName: string | null = null;
+      if (row.authorCode) {
+        if (!names.has(row.authorCode)) {
+          const user = this.store.findUserByCode(row.authorCode);
+          names.set(row.authorCode, user?.displayName ?? null);
+        }
+        authorName = names.get(row.authorCode) ?? null;
+      }
+      return { ...row, authorName };
+    });
+  }
+
+  async listRevisions(
+    userId: string | null,
+    isAdminUser: boolean,
+    padId: number
+  ): Promise<Array<PadRevisionMeta & { authorName: string | null }>> {
+    await this.requireManageablePad(userId, isAdminUser, padId);
+    return this.withAuthorNames(this.store.listRevisions(padId));
+  }
+
+  async getRevision(
+    userId: string | null,
+    isAdminUser: boolean,
+    padId: number,
+    revisionId: number
+  ) {
+    await this.requireManageablePad(userId, isAdminUser, padId);
+    const rev = this.store.findRevision(padId, revisionId);
+    // Scoped lookup: a revision id from another pad reads as not-found, never
+    // as a cross-pad body leak.
+    if (!rev) throw new AppError('Revision not found', 404, 'revision-not-found');
+    const [withName] = this.withAuthorNames([rev]);
+    return { ...withName, charCount: rev.text.length };
+  }
+
+  /**
+   * Roll back to a revision (R3). Ordered per §5.4: conflict check → forced
+   * pre-rollback snapshot → conditional updateText → forced post-rollback
+   * snapshot. A conflicting request has ZERO side effects — no snapshots, no
+   * body change — because the version check happens before anything is written.
+   */
+  async restoreRevision(
+    userId: string | null,
+    isAdminUser: boolean,
+    padId: number,
+    revisionId: number,
+    baseVersion: number,
+    excludeWsId: string | null
+  ) {
+    const pad = await this.requireManageablePad(userId, isAdminUser, padId);
+    const rev = this.store.findRevision(padId, revisionId);
+    if (!rev) throw new AppError('Revision not found', 404, 'revision-not-found');
+
+    // Mandatory baseVersion check (same contract as the HTTP text write): a
+    // rollback is a full-body overwrite and must not clobber a concurrent edit.
+    if (pad.textVersion !== baseVersion) {
+      const full = this.store.findPadById(padId);
+      return { ok: false, conflict: true, pad: full || pad };
+    }
+
+    const full = this.store.findPadById(padId);
+    if (!full) throw NotFoundError('Pad not found');
+    this.versionService.forceSnapshot(full, userId);
+
+    const updated = await this.updateText(userId, padId, rev.text, excludeWsId, baseVersion);
+    if (updated && (updated as any).conflict) {
+      // Raced between the pre-check and the write: report the conflict; the
+      // only side effect is a faithful snapshot of the unchanged pad, which is
+      // exactly what a snapshot taken now would have been anyway.
+      return updated;
+    }
+    this.versionService.forceSnapshot(updated as Pad, userId);
+    return { ok: true, textVersion: (updated as Pad).textVersion };
+  }
+
+  // ── Trash (R5/R6) ─────────────────────────────────────────────────
+
+  async listTrash(userId: string | null, isAdminUser: boolean) {
+    const ttlMs = TRASH_TTL_DAYS * 86400000;
+    return this.store
+      .listTrashMeta()
+      .filter((p) => this.canManagePad(userId, isAdminUser, p))
+      .map((p) => ({
+        id: p.id,
+        createdAt: p.createdAt,
+        deletedAt: p.deletedAt,
+        expiresAt: p.deletedAt != null ? p.deletedAt + ttlMs : null,
+        hasPassword: !!p.password,
+        charCount: p.charCount,
+      }));
+  }
+
+  async restoreTrashPad(userId: string | null, isAdminUser: boolean, padId: number) {
+    const meta = this.store.findTrashPadMetaById(padId);
+    if (!meta) throw NotFoundError('Pad not found');
+    if (!this.canManagePad(userId, isAdminUser, meta)) {
+      throw ForbiddenError('Access denied');
+    }
+    if (meta.deletedAt == null) {
+      throw new AppError('Pad is not in the trash', 409, 'not-in-trash');
+    }
+    const restored = this.store.restorePad(padId);
+    if (!restored) throw new AppError('Pad is not in the trash', 409, 'not-in-trash');
+    this.broadcast.toAll({ type: 'pad-restored', pad: this.padMeta(restored) });
+    return { ok: true, pad: this.padMeta(restored) };
+  }
+
+  /**
+   * Physical destruction shared by the trash purge and the TTL sweep: file DB
+   * rows first, then the pad row (its triggers clear the FTS row and the file
+   * references; revisions cascade). Disk unlinks run last via fs.promises so
+   * a crash between DB and disk leaves harmless orphan files rather than
+   * orphan DB rows pointing at missing data.
+   */
+  private async purgePadPhysically(padId: number): Promise<number> {
+    const filesToDelete = this.store.findFilesByPadId(padId);
     if (filesToDelete.length > 0) {
       this.store.removeFilesMany(filesToDelete.map((f) => f.id));
     }
@@ -414,13 +654,43 @@ class PadService {
       this.broadcast.toPad(padId, { type: 'file-deleted', padId, fileId: file.id });
     }
     this.store.removePad(padId);
-    this.broadcast.toAll({ type: 'pad-deleted', padId });
-    // Disk cleanup after DB is consistent; safeUnlink swallows ENOENT.
     await Promise.all(
       filesToDelete.map((file) => safeUnlink(path.join(this.store.FILES_DIR, file.filename)))
     );
+    return filesToDelete.length;
+  }
 
-    return { ok: true, deletedFiles: filesToDelete.length };
+  async purgeTrashPad(userId: string | null, isAdminUser: boolean, padId: number) {
+    const meta = this.store.findTrashPadMetaById(padId);
+    if (!meta) throw NotFoundError('Pad not found');
+    if (!this.canManagePad(userId, isAdminUser, meta)) {
+      throw ForbiddenError('Access denied');
+    }
+    if (meta.deletedAt == null) {
+      throw new AppError('Pad is not in the trash', 409, 'not-in-trash');
+    }
+    const deletedFiles = await this.purgePadPhysically(padId);
+    this.broadcast.toAll({ type: 'pad-deleted', padId });
+    return { ok: true, deletedFiles };
+  }
+
+  /**
+   * TTL sweep for the trash (R6): purge everything past TRASH_TTL_DAYS using
+   * the same physical path as an explicit purge. DB work is synchronous per
+   * pad; disk unlink is async (fs.promises) — never blocks the event loop.
+   */
+  async purgeExpiredTrash(ttlMs: number): Promise<number> {
+    const expired = this.store.findExpiredTrash(ttlMs);
+    for (const { id } of expired) {
+      try {
+        await this.purgePadPhysically(id);
+        logger.info({ padId: id }, 'Trash TTL: purged expired pad');
+      } catch (err) {
+        // One bad pad must not stop the sweep; it retries next interval.
+        logger.warn({ err, padId: id }, 'Trash TTL purge failed');
+      }
+    }
+    return expired.length;
   }
 
   async unlockPad(padId: number, password: string) {

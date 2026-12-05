@@ -38,8 +38,14 @@ class SQLiteStore {
    */
   async load() {
     sqlite.open();
-    // Populate in-memory data snapshot for backward compat
-    this.data = sqlite.getStoreSnapshot();
+    // Populate in-memory data snapshot for backward compat. Skipped when the
+    // database failed its boot-time integrity check: the snapshot reads every
+    // table, so on a damaged database it can throw on the first bad page —
+    // which would turn the degraded mode open() just set up (read-only,
+    // readiness 503) into a boot loop. Nothing needs the snapshot to boot.
+    if (sqlite.getIntegrity()?.ok) {
+      this.data = sqlite.getStoreSnapshot();
+    }
     logger.info('SQLite store loaded');
   }
 

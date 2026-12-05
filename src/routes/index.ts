@@ -6,6 +6,7 @@ const { requireWriteAccess } = require('../middlewares/writeAccess');
 
 const createAuthRouter = require('./auth');
 const createPadsRouter = require('./pads');
+const createTrashRouter = require('./trash');
 const createFilesRouter = require('./files');
 const createInvitationsRouter = require('./invitations');
 const createConvertRouter = require('./convert');
@@ -63,6 +64,7 @@ function mountRoutes(
   );
 
   app.use('/api/pads', createPadsRouter(padService, getPadClients, writeAccessService));
+  app.use('/api/trash', createTrashRouter(padService, getPadClients, writeAccessService));
   app.use('/api/files', createFilesRouter(fileService, padService, writeAccessService));
   app.use('/api/invitations', createInvitationsRouter(inviteService, writeAccessService));
   app.use('/api/convert', createConvertRouter(convertService, padService, writeAccessService));
