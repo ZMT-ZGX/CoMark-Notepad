@@ -2,12 +2,36 @@
 
 const { parentPort, workerData } = require('worker_threads');
 const zlib = require('zlib');
-const mammoth = require('mammoth');
-const { PDFParse } = require('pdf-parse');
-const TurndownService = require('turndown');
-const { gfm } = require('@joplin/turndown-plugin-gfm');
-const readExcelFile = require('read-excel-file/node');
-const AdmZip = require('adm-zip');
+
+// Lazy-load heavy format libraries inside the handler that needs them so
+// lightweight conversions (TXT/CSV/JSON/XML/YAML/images) skip loading ~26 MB
+// of PDF/Office/HTML parsers on every worker spawn.
+let _mammoth;
+let _PDFParse;
+let _TurndownService;
+let _gfm;
+let _readExcelFile;
+let _AdmZip;
+
+function getMammoth() {
+  return (_mammoth ||= require('mammoth'));
+}
+function getPdfParse() {
+  return (_PDFParse ||= require('pdf-parse').PDFParse);
+}
+function getTurndown() {
+  if (!_TurndownService) {
+    _TurndownService = require('turndown');
+    _gfm = require('@joplin/turndown-plugin-gfm').gfm;
+  }
+  return { TurndownService: _TurndownService, gfm: _gfm };
+}
+function getReadExcelFile() {
+  return (_readExcelFile ||= require('read-excel-file/node'));
+}
+function getAdmZip() {
+  return (_AdmZip ||= require('adm-zip'));
+}
 
 // CONVERT_MAX_BYTES, passed in by convertService so the archive caps move
 // with the configured upload/convert ceiling instead of a hardcoded constant.
@@ -83,6 +107,7 @@ function detectFileType(buffer, originalName, mimeType) {
 
 function detectZipType(buf, fallbackExt) {
   try {
+    const AdmZip = getAdmZip();
     const zip = new AdmZip(buf);
     const entries = new Set(zip.getEntries().map(e => e.entryName));
     if (entries.has('word/document.xml'))  return { ext: '.docx', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' };
@@ -233,6 +258,7 @@ function ensureOutputSize(markdown) {
 // ── HTML → Markdown (hardened) ──────────────────────────────────────────────
 
 function htmlToMarkdown(html) {
+  const { TurndownService, gfm } = getTurndown();
   const turndown = new TurndownService({ headingStyle: 'atx', codeBlockStyle: 'fenced' });
   turndown.use(gfm);
 
@@ -248,6 +274,17 @@ function htmlToMarkdown(html) {
       node.getAttribute('type') === 'checkbox',
     replacement: (_, node) =>
       node.getAttribute('checked') !== null ? '[x]' : '[ ]',
+  });
+
+  // Preserve <strike> and inline CSS line-through (synced from markitdown#2342).
+  turndown.addRule('strikeCompat', {
+    filter: (node) => {
+      if (node.nodeName === 'STRIKE') return true;
+      if (node.nodeName === 'DEL' || node.nodeName === 'S') return false;
+      const style = node.getAttribute?.('style') || '';
+      return /text-decoration[^;]*\bline-through\b/i.test(style);
+    },
+    replacement: (content) => (content.trim() ? `~~${content}~~` : ''),
   });
 
   // Strip dangerous href/src protocols
@@ -266,13 +303,19 @@ function htmlToMarkdown(html) {
   turndown.addRule('safeImage', {
     filter: 'img',
     replacement: (_, node) => {
-      const src = (node.getAttribute('src') || '').trim().toLowerCase();
-      if (src.startsWith('javascript:') || src.startsWith('data:') || src.startsWith('vbscript:')) {
+      const rawSrc = (node.getAttribute('src') || '').trim();
+      const rawDataSrc = (node.getAttribute('data-src') || '').trim();
+      // Prefer data-src when src is missing or a placeholder data URI (synced from markitdown#2417).
+      const chosen =
+        rawDataSrc && (!rawSrc || rawSrc.toLowerCase().startsWith('data:'))
+          ? rawDataSrc
+          : rawSrc;
+      const lower = chosen.toLowerCase();
+      if (lower.startsWith('javascript:') || lower.startsWith('data:') || lower.startsWith('vbscript:')) {
         return '';
       }
       const alt = node.getAttribute('alt') || '';
-      const origSrc = node.getAttribute('src') || '';
-      return `![${alt}](${origSrc})`;
+      return `![${alt}](${chosen})`;
     },
   });
 
@@ -291,7 +334,8 @@ function htmlToMarkdown(html) {
 function escapeTableCell(value) {
   if (value === null || value === undefined) return '';
   const text = value instanceof Date ? value.toISOString() : String(value);
-  return text.replace(/\r?\n/g, '<br>').replace(/\|/g, '\\|').trim();
+  // Double any backslash run preceding a pipe before escaping the pipe (markitdown#2464).
+  return text.replace(/\r?\n/g, '<br>').replace(/(?<!\\)(\\*)\|/g, '$1$1\\|').trim();
 }
 
 function rowsToMarkdownTable(rows, { keepBlankRows = false } = {}) {
@@ -349,12 +393,14 @@ function parseCsv(text) {
     } else if (ch === ',') {
       row.push(cell);
       cell = '';
-    } else if (ch === '\n') {
+    } else if (ch === '\r' || ch === '\n') {
+      // Support CR-only, CRLF, and LF line endings uniformly (synced from markitdown#2412).
+      if (ch === '\r' && next === '\n') i++;
       row.push(cell);
       rows.push(row);
       row = [];
       cell = '';
-    } else if (ch !== '\r') {
+    } else {
       cell += ch;
     }
   }
@@ -381,9 +427,21 @@ function stripUtf8Bom(text) {
 // blank input lines, Python csv.reader yields `[]` — both are blank here.
 function trimOuterBlankRows(rows) {
   const isBlank = row => !row.some(cell => String(cell).length > 0);
-  while (rows.length > 0 && isBlank(rows[0])) rows.shift();
-  while (rows.length > 1 && isBlank(rows[1])) rows.splice(1, 1);
-  while (rows.length > 0 && isBlank(rows[rows.length - 1])) rows.pop();
+  // Batch-remove leading, post-header, and trailing blank runs in O(n) (markitdown@f0c5d01).
+  let start = 0;
+  while (start < rows.length && isBlank(rows[start])) start++;
+  if (start === rows.length) {
+    rows.length = 0;
+    return;
+  }
+  const headerIndex = start;
+  let bodyStart = start + 1;
+  while (bodyStart < rows.length && isBlank(rows[bodyStart])) bodyStart++;
+  let end = rows.length;
+  while (end > bodyStart && isBlank(rows[end - 1])) end--;
+  rows.splice(end);
+  if (bodyStart > headerIndex + 1) rows.splice(headerIndex + 1, bodyStart - headerIndex - 1);
+  if (headerIndex > 0) rows.splice(0, headerIndex);
 }
 
 // ── OOXML / PPTX helpers ────────────────────────────────────────────────────
@@ -425,6 +483,7 @@ async function convertPdf(buffer) {
   // pdf-parse v2 exposes a PDFParse class (v1's default-export function was
   // removed). Construct with { data }, call getText(), then release resources.
   // The Uint8Array is a view over the buffer, not another full copy.
+  const PDFParse = getPdfParse();
   const parser = new PDFParse({
     data: new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength),
   });
@@ -522,6 +581,7 @@ function inflateRawCount(raw, cap) {
 async function assertSafeArchive(buffer, label) {
   let zip;
   try {
+    const AdmZip = getAdmZip();
     zip = new AdmZip(buffer);
   } catch {
     throw conversionInputError(`${label}: not a readable ZIP archive`);
@@ -574,12 +634,14 @@ async function assertSafeArchive(buffer, label) {
 
 async function convertDocx(buffer) {
   await assertSafeArchive(buffer, 'DOCX');
+  const mammoth = getMammoth();
   const result = await mammoth.convertToHtml({ buffer });
   return htmlToMarkdown(result.value);
 }
 
 async function convertXlsx(buffer) {
   await assertSafeArchive(buffer, 'XLSX');
+  const readExcelFile = getReadExcelFile();
   const sheetsResult = await readExcelFile(buffer, { sheet: 'all' });
   return sheetsResult
     .map(({ sheet, data }) => {
@@ -592,6 +654,7 @@ async function convertXlsx(buffer) {
 
 async function convertPptx(buffer) {
   await assertSafeArchive(buffer, 'PPTX');
+  const AdmZip = getAdmZip();
   const zip = new AdmZip(buffer);
   const entries = zip.getEntries();
 

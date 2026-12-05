@@ -223,8 +223,12 @@ class ConvertService {
     originalName: string
   ): Promise<string> {
     return new Promise((resolve, reject) => {
+      // Transfer ownership of standalone ArrayBuffers (e.g. fs.readFile outputs
+      // > 8KB) so large inputs aren't cloned a second time across threads.
+      const canTransfer = buffer.byteOffset === 0 && buffer.byteLength === buffer.buffer.byteLength;
       const worker = new Worker(path.join(__dirname, '../../convert-worker.js'), {
         workerData: { buffer, ext, mimeType, originalName, maxBytes: CONVERT_MAX_BYTES },
+        ...(canTransfer ? { transferList: [buffer.buffer] } : {}),
         resourceLimits: { maxOldGenerationSizeMb: CONVERT_WORKER_HEAP_MB },
       });
       let settled = false;

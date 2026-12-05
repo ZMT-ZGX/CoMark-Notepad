@@ -2,6 +2,16 @@
 
 const pino = require('pino');
 
+function resolvePrettyTransport() {
+  if (process.env.NODE_ENV === 'production') return undefined;
+  try {
+    require.resolve('pino-pretty');
+    return { target: 'pino-pretty', options: { colorize: true } };
+  } catch {
+    return undefined;
+  }
+}
+
 const logger = pino({
   level: process.env.LOG_LEVEL || 'info',
   // Defence in depth: pad unlock tokens travel in X-Pad-Token and sessions in
@@ -41,10 +51,7 @@ const logger = pino({
     ],
     censor: '[REDACTED]',
   },
-  transport:
-    process.env.NODE_ENV !== 'production'
-      ? { target: 'pino-pretty', options: { colorize: true } }
-      : undefined,
+  transport: resolvePrettyTransport(),
   base: { pid: process.pid },
 });
 

@@ -7,9 +7,12 @@ const path = require('node:path');
 const WORKER_PATH = path.join(__dirname, '..', 'convert-worker.js');
 
 // Spawn convert-worker.js and return the markdown result
-function runWorker(workerData) {
+function runWorker(workerData, transferList) {
   return new Promise((resolve, reject) => {
-    const worker = new Worker(WORKER_PATH, { workerData });
+    const worker = new Worker(WORKER_PATH, {
+      workerData,
+      ...(transferList ? { transferList } : {}),
+    });
     worker.on('message', (msg) => {
       if (msg.ok) resolve(msg.markdown);
       else reject(new Error(msg.error));
@@ -130,6 +133,36 @@ test('CSV: all-blank input converts to empty markdown (worker reports empty resu
   );
 });
 
+test('CSV: parses CR-only line endings (markitdown#2412)', async () => {
+  const md = await runWorker({
+    buffer: Buffer.from('a,b\r1,2\r3,4'),
+    ext: '.csv',
+    mimeType: 'text/csv',
+    originalName: 'cr-only.csv',
+  });
+  assert.equal(md, '| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |');
+});
+
+test('CSV: preserves all columns by matching the widest row (markitdown#2430)', async () => {
+  const md = await runWorker({
+    buffer: Buffer.from('a,b\n1,2,3,4\n'),
+    ext: '.csv',
+    mimeType: 'text/csv',
+    originalName: 'wide.csv',
+  });
+  assert.equal(md, '| a | b |  |  |\n| --- | --- | --- | --- |\n| 1 | 2 | 3 | 4 |');
+});
+
+test('CSV: escapes backslashes preceding pipe characters (markitdown#2464)', async () => {
+  const md = await runWorker({
+    buffer: Buffer.from('col\n"a\\|b"\n"a\\\\|b"\n'),
+    ext: '.csv',
+    mimeType: 'text/csv',
+    originalName: 'pipes.csv',
+  });
+  assert.equal(md, '| col |\n| --- |\n| a\\\\\\|b |\n| a\\\\\\\\\\|b |');
+});
+
 test('unsupported type returns error', async () => {
   await assert.rejects(
     () => runWorker({
@@ -237,6 +270,33 @@ test('HTML: normalizes trailing whitespace and blank lines', async () => {
   });
   // Should not have more than 2 consecutive newlines
   assert.ok(!md.includes('\n\n\n'), 'Should collapse excessive blank lines');
+});
+
+test('HTML: prefers data-src over placeholder data URI in img src (markitdown#2417)', async () => {
+  const html = [
+    '<img src="data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==" data-src="https://example.com/real.png" alt="lazy">',
+    '<img src="data:image/gif;base64,R0lGOD==" data-src="javascript:alert(1)" alt="blocked">',
+  ].join('');
+  const md = await runWorker({
+    buffer: Buffer.from(html),
+    ext: '.html',
+    mimeType: 'text/html',
+    originalName: 'lazy.html',
+  });
+  assert.ok(md.includes('![lazy](https://example.com/real.png)'), 'Should prefer data-src over data: placeholder');
+  assert.ok(!md.includes('javascript:'), 'Should still block unsafe data-src schemes');
+});
+
+test('HTML: preserves strikethrough from <strike> and CSS line-through (markitdown#2342)', async () => {
+  const html = '<p><strike>old</strike> and <span style="text-decoration: line-through">gone</span></p>';
+  const md = await runWorker({
+    buffer: Buffer.from(html),
+    ext: '.html',
+    mimeType: 'text/html',
+    originalName: 'strike.html',
+  });
+  assert.ok(md.includes('~~old~~'), `Expected ~~old~~ in: ${md}`);
+  assert.ok(md.includes('~~gone~~'), `Expected ~~gone~~ in: ${md}`);
 });
 
 // ── PPTX ────────────────────────────────────────────────────────────────────
@@ -358,6 +418,55 @@ test('PPTX: no slides throws error', async () => {
     }),
     /No slide content found/
   );
+});
+
+test('PPTX: omits empty title heading and empty notes section (markitdown#2442, #2427)', async () => {
+  const zip = new AdmZip();
+  zip.addFile(
+    'ppt/slides/slide1.xml',
+    Buffer.from(
+      '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" ' +
+      'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' +
+      '<p:cSld><p:spTree>' +
+      '<p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>   </a:t></a:r></a:p></p:txBody></p:sp>' +
+      '<p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:t>Slide body</a:t></a:r></a:p></p:txBody></p:sp>' +
+      '</p:spTree></p:cSld></p:sld>'
+    )
+  );
+  zip.addFile(
+    'ppt/notesSlides/notesSlide1.xml',
+    Buffer.from(
+      '<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" ' +
+      'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' +
+      '<p:cSld><p:spTree>' +
+      '<p:sp><p:nvSpPr><p:nvPr><p:ph type="sldImg"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Slide 1</a:t></a:r></a:p></p:txBody></p:sp>' +
+      '<p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:t>1</a:t></a:r></a:p></p:txBody></p:sp>' +
+      '</p:spTree></p:cSld></p:notes>'
+    )
+  );
+  const md = await runWorker({
+    buffer: zip.toBuffer(),
+    ext: '.pptx',
+    mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    originalName: 'empty-meta.pptx',
+  });
+  assert.ok(md.includes('<!-- Slide 1 -->'), 'Should fall back to slide comment when title is blank');
+  assert.ok(!md.includes('## '), 'Should not emit empty heading');
+  assert.ok(!md.includes('Notes:'), 'Should not emit empty Notes section');
+});
+
+test('Worker transferList: zero-copy handoff detaches standalone buffer without breaking conversion', async () => {
+  const payload = 'k,v\n' + 'x,1\n'.repeat(8000);
+  const bytes = Buffer.byteLength(payload, 'utf8');
+  const ab = new ArrayBuffer(bytes);
+  const buf = Buffer.from(ab);
+  buf.write(payload, 0, 'utf8');
+  const md = await runWorker(
+    { buffer: buf, ext: '.csv', mimeType: 'text/csv', originalName: 'large.csv' },
+    [ab]
+  );
+  assert.equal(ab.byteLength, 0, 'ArrayBuffer should be detached after zero-copy transfer');
+  assert.ok(md.startsWith('| k | v |'), 'Converted markdown should remain intact');
 });
 
 // ── Image ───────────────────────────────────────────────────────────────────
