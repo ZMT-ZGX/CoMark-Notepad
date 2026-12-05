@@ -2,6 +2,36 @@
 
 All notable changes to this project are documented in this file. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.5.0] - 2026-12-05
+
+> 为了什么：把「Pad 名字、粘贴截图、容器真恢复、关键交互 E2E」四块缺口补齐并纳入发布门禁。MINOR 版本：新增用户可见功能（Pad 显式/推导标题、粘贴图片走附件 + 正文 Markdown 预览）与真实容器演练 CI，无破坏性协议变更。门禁：集成测试 **155/155**、E2E **28/28**。设计细节见 `docs/batch-2026-12-titles-images-drill.md`。
+
+### 新增与改进
+
+1. **Pad 标题与双路径标题搜索**
+   - 有效标题按「显式标题（`pads.title`）→ 正文首行去除 Markdown 装饰后的推导标题（跳过纯图片行，≤30 字加 `…`）→ 编号回退」决定；浏览器标签标题与导出文件名（过滤非法字符）同步跟随。
+   - 上锁 Pad 在未持有效 `X-Pad-Token` 时，`title` 在 `/api/state`、`/api/search`、`/api/trash` 中一律返回 `null`；未命名 Pad 首行变动经 `FTS_SYNC_DEBOUNCE_MS` 去抖后广播 `pad-updated`（帧内不携带标题），关停时通过 `PadService.clearTitleTimers()` 清理定时器。
+   - 新增 `PATCH /api/pads/:id`（`canManagePad` 权限 + `requireWriteAccess` 门控，门控写路径 14 → **15 HTTP** + 1 WS = **16**；控制字符转空格、折叠空白、空串清除显式标题、超 80 字返回 400）。
+   - `pad_search.title` 写入显式标题并与 `pads` 事务同步（FTS 节流更新仅刷新 `content`，保留 `title`）；`bm25` 权重向标题倾斜（`8.0`），1–2 字符短词 LIKE 路径同步检索 `s.title`。
+   - 前端：标签右键 / 长按菜单新增「重命名」（桌面端支持双击标签），长标题省略号截断 + 悬停完整提示，编辑首行实时更新当前标签与 `pad.title`；搜索结果与回收站列表展示标题。
+2. **粘贴图片改走附件 + 正文 Markdown 预览**
+   - 编辑器粘贴图片优先走 `POST /api/upload` 上传为当前 Pad 附件，并在光标处通过 `setEditorText()` 插入 `![<文件名>](/api/files/<id>)`（天然受 `pad_file_refs` 引用保护）；上传期间切换 Pad、失锁或处于只读态会取消插入，IME 组合输入期间延迟到 `compositionend` 后落盘；断网或网络错误时对安全图片类型（≤ ~56KB）回退内嵌 `data:` URL，服务端拒绝上传则弹窗提示且保持正文不变。
+   - 新增头部「预览」按钮与快捷键 `Ctrl/⌘ + Shift + P`，复用 `marked` + `DOMPurify` + 目录生成弹窗展示当前正文的只读 Markdown 快照；`/api/files/<id>` 图片通过带 `X-Pad-Token` 的 `fetch` 转为 `blob:` URL 渲染（令牌不进 URL），关闭或重渲染时自动中止请求并释放 `blob:` URL。
+3. **修复 `restore.sh` 并建立真实容器备份恢复演练 CI**
+   - 修复 `scripts/restore.sh` 在停机后对目标容器执行 `docker exec` 必然失败并遗留旧 `-wal`/`-shm` 的缺陷：改用 `--network none --read-only` 的临时容器挂载同一 `/app/data` 卷，停机前完成 `.db` 完整性/`files` 校验与归档条目安全过滤（拒绝链接与越界路径），停机后统一属主与权限、原子替换并清理 WAL/SHM，失败自动回滚；脚本同步适配 `node:20-alpine` BusyBox 工具链（`sleep 86400`、`mv -f`、`tar -tvzf` + `NF==6`、`tar -xzof` + 显式 `chmod`）。
+   - 新增 `scripts/backup-drill.sh` 与 CI `backup-restore` 任务：起隔离 Compose 服务造数据（含正文、显式标题、写权限与附件）→ 跑 `backup.sh` → 篡改数据并释放写权限 → 跑 `restore.sh` → 等待就绪探针 → 校验恢复后正文、标题、附件字节一致且恢复后写入/上传可用。
+
+### 修复（E2E 与验证过程发现）
+
+- **`public/vendor/diff_match_patch.js` 泄露全局 `module`/`exports`** — 该文件在 `index.html` 首位加载时直接声明了全局 `var module` / `var exports`，导致随后加载的 `marked.min.js`、`purify.min.js`、`alloy_finger.js` 误入 CommonJS 分支，`window.marked` / `window.DOMPurify` / `window.AlloyFinger` 在浏览器中为 `undefined`（预览一直退化为 `<pre>` 纯文本）。现将 `diff_match_patch.js` 包裹进 IIFE，仅暴露 `window.diff_match_patch`。
+- **点前缀 `DATA_DIR` 下文件下载返回 500** — `src/routes/files.ts` 的 `res.sendFile(filepath)` 默认 `dotfiles: 'ignore'`，当 `DATA_DIR` 路径包含 `.` 开头的目录段（如 `tests/e2e/.e2e-data-dir` 或 `~/.local/...`）时 `send` 抛出 `NotFoundError`（非 `ENOENT`）落入 500。现改为 `res.sendFile(filepath, { dotfiles: 'allow' }, ...)`（路径已由 `fileService.downloadFile` 严格限定为受管上传文件）。
+- **E2E 测试基建加固** — `playwright.config.ts` 仅在协调进程清理一次 `.e2e-data-dir`（避免 worker 启动/重试时误删运行中服务的目录）；为 `password` / `title` / `collaboration` spec 分配独立 `X-Forwarded-For` 桶避免共享限流配额。
+
+### 测试与门禁
+
+- 新增集成测试 3 例（152 → **155/155**）：Pad 显式标题与锁态/搜索/清空回退、FTS 节流后标题检索保留与广播帧脱敏、回收站列表标题与加锁隐藏；`write-access.test.js` 门控清单同步覆盖至 **15 HTTP** 写路径。
+- 新增 Playwright E2E 11 例（17 → **28/28**）：Pad 标题重命名与短词搜索 + 预览（桌面 1280px & 移动 390px）、粘贴图片下载字节与 `Ctrl+Shift+P` 预览 `blob:` 验证、离线小图内嵌与预览、服务端拒传保护、上传期间切换 Pad 取消插入、修订历史预览/回滚（含 `REVISION_MAX_VERSION_GAP=2`）、回收站软删恢复与历史保留、hash 路由直达与历史栈导航。
+
 ## [1.4.0] - 2026-12-05
 
 > 为了什么：一次发版落地两件事 —— **数据可恢复性**（修订历史 + Pad 回收站）与**性能 / 数据安全专项**（对标高星项目 → 实测 → 修复）。MINOR 版本：新增用户可见功能，无破坏性协议变更。门禁：集成测试 **152/152**、E2E **17/17**、`npm audit` **0**。

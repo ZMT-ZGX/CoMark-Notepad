@@ -11,12 +11,13 @@
 
 ## 核心特性
 
-- **多 Pad 标签** — 多个独立记事本，支持新建、切换、长按删除
+- **多 Pad 标签与标题** — 多个独立记事本，支持新建、切换、右键/长按/双击重命名（留空则从正文首行自动推导默认标题；加锁 Pad 解锁前不泄漏标题）
 - **Patch 协同算法** — 基于 `diff-match-patch`，多设备同时编辑不丢内容（告别全量覆盖）
 - **离线队列** — 断网时编辑进 localStorage（按 pad 隔离），重连后按序自动 flush
 - **WS 心跳保活** — 30 秒 ping/pong + 强杀幽灵连接，内存不会泄漏
-- **SQLite 全文搜索** — FTS5（trigram 分词）毫秒级搜索；高亮用私有区定界符防 XSS；加锁 Pad 需 unlock token 才出现在结果中
-- **文件共享** — 拖拽 / 粘贴（⌘/Ctrl+V 上传剪贴板文件或截图）/ 点击上传（Busboy 流式，**100MB** 上限），支持中文文件名
+- **SQLite 全文搜索** — FTS5（trigram 分词）毫秒级搜索（同时检索标题与正文，支持 1–2 字中文短词 LIKE 兜底）；高亮用私有区定界符防 XSS；加锁 Pad 需 unlock token 才出现在结果中
+- **文件共享与图片粘贴** — 拖拽 / 粘贴 / 点击上传（Busboy 流式，**100MB** 上限），支持中文文件名；编辑器内粘贴截图直接上传为 Pad 附件并插入引用（断网时小图自动回退内嵌 base64）
+- **正文 Markdown 预览** — 一键渲染当前手记（`Ctrl/⌘ + Shift + P`），复用 `marked` + `DOMPurify` 净化与目录提取；附件图片通过带 `X-Pad-Token` 的 `fetch` 加载并释放 Blob URL，加锁手记的图片也能直接预览
 - **文件转 Markdown** — PDF / DOCX / XLSX / PPTX / HTML / CSV / TXT / JSON / XML / YAML 及 JPG / PNG / GIF 一键转换（默认 **100MB** 上限，与上传对齐）
 - **邀请制访问控制** — 三级权限（公开 / 受邀 / 管理员），HMAC Cookie 认证
 - **写权限门控**（公网部署）— `WRITE_ACCESS_MODE=gated` 下访客默认只读，输入口令获 7 天写权限（滑动续期），管理员可授予成员永久写权限（信任白名单，可撤销）。详见[写权限门控](#写权限门控)
@@ -40,6 +41,7 @@
 | `Ctrl/⌘ + U` | 打开文件选择器 |
 | `Ctrl/⌘ + F` | 搜索文件列表（非编辑区时） |
 | `Ctrl/⌘ + Shift + F` | 全文搜索 Pad（SQLite FTS5） |
+| `Ctrl/⌘ + Shift + P` | 预览当前 Pad 正文（Markdown 快照） |
 | `Ctrl/⌘ + 1-9` | 切换到第 N 个 Pad |
 | `Ctrl/⌘ + ,` | 切换主题（auto / dark / light） |
 | `Ctrl/⌘ + K` | 显示快捷键帮助 |
@@ -58,7 +60,7 @@
 | 运行时校验 | Zod v4 |
 | 安全 | Helmet CSP · express-rate-limit · timing-safe 比较 |
 | 前端 | 原生 HTML / CSS / ES Modules（零框架）· hotkeys-js · AlloyFinger |
-| 测试 | Node.js test runner（152 个集成测试）+ Playwright E2E（17 个）|
+| 测试 | Node.js test runner（155 个集成测试）+ Playwright E2E（28 个）|
 | 工程化 | ESLint + Prettier + simple-git-hooks + GitHub Actions CI |
 
 ## 快速开始
@@ -110,6 +112,9 @@ docker compose logs -f
 
 性能与数据安全专项（对标高星项目的调研、实测基线、逐项修复与前后对比）
 见 **[docs/performance-and-data-security-2026-12.md](docs/performance-and-data-security-2026-12.md)**。
+
+Pad 标题、图片走附件与容器备份恢复演练（v1.5.0 批设计与验收）
+见 **[docs/batch-2026-12-titles-images-drill.md](docs/batch-2026-12-titles-images-drill.md)**。
 
 数据持久化在 `./data` 目录（SQLite 数据库 + 上传文件）；Docker 部署时位于
 `notepad-data` 卷中。
@@ -200,9 +205,10 @@ docker compose logs -f
 - `DELETE /api/invitations/:token` — 删除令牌
 
 ### Pad
-- `GET  /api/state` — 获取可访问的 Pads + 文件（加锁 Pad 的文件列表需 `X-Pad-Token`）
-- `GET  /api/search?q=<terms>` — FTS5 全文搜索（**先按可见范围过滤、再截断 20 条** —— 自己的 Pad 不会被他人的结果挤掉；加锁 Pad 需 `X-Pad-Token`，支持逗号分隔多 token）。≥3 字符词为子串匹配（trigram），1–2 字符词（常见中文双字词）走 LIKE 兜底；纯数字查询命中 Pad id 时首位直达（`kind: "pad-id"`）
+- `GET  /api/state` — 获取可访问的 Pads + 文件（含 `title` / `explicitTitle`；加锁 Pad 未解锁时隐藏标题与文件列表）
+- `GET  /api/search?q=<terms>` — FTS5 全文搜索（**先按可见范围过滤、再截断 20 条** —— 自己的 Pad 不会被他人的结果挤掉；加锁 Pad 需 `X-Pad-Token`，支持逗号分隔多 token）。同时命中显式标题与正文（标题权重更高）；≥3 字符词为子串匹配（trigram），1–2 字符词（常见中文双字词）走 LIKE 兜底；纯数字查询命中 Pad id 时首位直达（`kind: "pad-id"`）
 - `POST /api/pads` — 创建 Pad
+- `PATCH /api/pads/:id` — 设置或清空 Pad 显式标题 `{ title: string | null }`（仅管理者；受写权限门控）
 - `PUT  /api/pads/:id/text` — 全量更新文本（HTTP 兜底；加锁需 header）
 - `POST /api/pads/:id/text` — 同上，供 `sendBeacon` / unload 兜底
 - `GET  /api/pads/:id/revisions` — 修订快照元数据列表（仅管理者；不含正文）
@@ -213,7 +219,7 @@ docker compose logs -f
 - `POST /api/pads/:id/unlock` — 校验密码，返回 unlock token
 
 ### 回收站
-- `GET    /api/trash` — 当前用户可管理的已删 Pad 列表（含 `deletedAt` / `expiresAt`）
+- `GET    /api/trash` — 当前用户可管理的已删 Pad 列表（含 `deletedAt` / `expiresAt` / `title`；加锁 Pad 隐藏 `title`）
 - `POST   /api/trash/:id/restore` — 从回收站恢复（正文、版本、附件引用、密码全部原样保留）
 - `DELETE /api/trash/:id` — 彻底删除（物理清除正文、附件、历史快照，不可恢复）
 
@@ -272,11 +278,11 @@ docker compose logs -f
 ## 测试
 
 ```bash
-npm test                  # 全部集成测试（152 个）
+npm test                  # 全部集成测试（155 个）
 npm run typecheck         # TypeScript 严格检查
 npm run lint              # ESLint
 npm run format:check      # Prettier
-npm run test:e2e          # Playwright E2E，17 个（需先 npm run build）
+npm run test:e2e          # Playwright E2E，28 个（需先 npm run build）
 npm run bench             # 性能基准：只用于同机前后对比，不是测试、不进 CI
 ```
 
@@ -296,21 +302,21 @@ collab-notepad/
 │   ├── db/                # sqlite.ts (含 FTS5 schema + 触发器) · pads · files · revisions · users · invitations · writeGrants · migrate
 │   ├── store/             # DataStore facade
 │   ├── validators/        # Zod schemas
-│   ├── utils/             # crypto · auth · errors · file · logger · clientIp（反代后的客户端 IP，WS 限流用）
+│   ├── utils/             # crypto · auth · errors · file · logger · padTitle · clientIp（反代后的客户端 IP，WS 限流用）
 │   └── ws/                # connections · broadcast · index · handlers · validate · close
 ├── public/
 │   ├── index.html
 │   ├── js/                # ES Modules（零框架）
 │   │   ├── core.js        # state singleton（形状 + setter 都在这里）
-│   │   ├── text-sync.js   # patch 同步、离线队列、图片粘贴
+│   │   ├── text-sync.js   # patch 同步、离线队列、图片粘贴上传（断网小图回退）
 │   │   ├── ws.js          # WS 客户端
 │   │   ├── server.js      # HTTP API 客户端
-│   │   ├── pads.js        # Pad 标签（含右键菜单：历史版本 / 移到回收站）
+│   │   ├── pads.js        # Pad 标签（含右键/长按菜单：重命名 / 历史版本 / 移到回收站）
 │   │   ├── history.js     # 修订历史 / 回收站 UI
 │   │   ├── router.js      # hash 路由（#/pad/<id> 直达 + 前进后退）
 │   │   ├── files.js       # 文件列表
 │   │   ├── search.js      # FTS5 搜索 UI
-│   │   ├── preview.js     # Markdown 预览 + TOC
+│   │   ├── preview.js     # Markdown 预览（文件 + 正文快照，带 X-Pad-Token 图片加载）+ TOC
 │   │   ├── presence.js    # 在线成员芯片（纯转发）
 │   │   ├── write-access.js# 写权限 UI：只读横幅 / 可写 chip / 口令弹窗 / 成员管理
 │   │   ├── shortcuts.js   # 键盘快捷键
@@ -325,7 +331,7 @@ collab-notepad/
 │   └── style.css
 ├── convert-worker.js      # Worker Thread 文件转换引擎
 ├── bench/                 # 性能基准 run.js（npm run bench）
-├── tests/                 # 集成测试（152 个，共享 harness 在 tests/helpers.js）
+├── tests/                 # 集成测试（155 个，共享 harness 在 tests/helpers.js）
 │   ├── identity.test.js
 │   ├── smoke.test.js
 │   ├── revision.test.js   # 修订历史（快照节流/淘汰/预览/回滚）
@@ -335,9 +341,9 @@ collab-notepad/
 │   ├── security.test.js
 │   ├── concurrency.test.js
 │   ├── integrity.test.js  # 备份校验（含容器内暂存位置）+ 启动完整性检查/只读降级
-│   └── e2e/               # Playwright E2E（17 个）
-├── scripts/               # 运维：deploy.sh（构建+健康检查+回滚）· backup.sh（校验过的快照）· restore.sh · sqlite-backup.js
-├── docs/                  # DEPLOYMENT.md（自托管运维手册）· performance-and-data-security-2026-12.md（性能/数据安全专项）· revision-history-and-trash.md · competitive-analysis*.md（竞品分析）
+│   └── e2e/               # Playwright E2E（28 个）
+├── scripts/               # 运维：deploy.sh（构建+健康检查+回滚）· backup.sh（校验过的快照）· restore.sh · backup-drill.sh（隔离容器演练）· sqlite-backup.js
+├── docs/                  # DEPLOYMENT.md（自托管运维手册）· batch-2026-12-titles-images-drill.md · performance-and-data-security-2026-12.md · revision-history-and-trash.md · competitive-analysis*.md
 ├── Dockerfile             # 多阶段生产镜像
 ├── docker-compose.yml     # Compose + Caddy；服务级 mem_limit / cpus
 ├── Caddyfile              # 反向代理 + 自动 HTTPS
@@ -348,7 +354,6 @@ collab-notepad/
 ## 已知限制
 
 - **冲突合并** — 两人在同一位置同时插入时后到 patch 可能失败（无 OT/CRDT）
-- **图片 base64 直接存 SQLite** — 简单但膨胀大（>2MB 自动拒绝）
 - **没 OT/CRDT** — 重度并发编辑建议升级到 Yjs
 
 ## Changelog

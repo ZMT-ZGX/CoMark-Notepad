@@ -18,7 +18,7 @@ collab-notepad/
 │   ├── db/                       # sqlite.ts (FTS5 + triggers, boot integrity check) · pads · files · revisions · padFileRefs · revokedTokens · users · invitations · writeGrants · migrate
 │   ├── store/                    # DataStore facade
 │   ├── validators/               # Zod schemas
-│   ├── utils/                    # crypto · auth · errors · file · logger · clientIp
+│   ├── utils/                    # crypto · auth · errors · file · logger · padTitle · clientIp
 │   └── ws/                       # connections · broadcast · index · handlers · validate · close
 ├── public/                       # Frontend (vanilla JS, zero framework)
 │   ├── index.html
@@ -27,7 +27,7 @@ collab-notepad/
 │   │   ├── text-sync.js          # Patch send, offline queue, image paste
 │   │   ├── ws.js                 # WebSocket client
 │   │   ├── server.js             # HTTP API client
-│   │   ├── pads.js               # Pad tabs (context menu: history / move-to-trash)
+│   │   ├── pads.js               # Pad tabs (context menu: rename / history / move-to-trash)
 │   │   ├── history.js            # Revision-history + trash UI
 │   │   ├── router.js             # Hash router: #/pad/<id> deep links + back/forward
 │   │   ├── files.js              # File list · drag/paste/click upload
@@ -47,7 +47,7 @@ collab-notepad/
 │   └── style.css
 ├── convert-worker.js             # Worker thread: file → Markdown
 ├── bench/                        # run.js — performance benchmark (`npm run bench`; NOT a test, not in CI)
-├── tests/                        # 152 integration tests (node --test)
+├── tests/                        # 155 integration tests (node --test)
 │   ├── helpers.js                # Shared harness: spawnServer / stopServer / stopServerKeepData / installOriginFetch (NOT a test file)
 │   ├── identity.test.js          # Auth & access control (36)
 │   ├── smoke.test.js             # Core API, WebSocket, R8 search regressions (42)
@@ -58,9 +58,9 @@ collab-notepad/
 │   ├── security.test.js          # WS frames, proxy-aware WS limits, orphans, zip bombs, quotas, convert authz (13)
 │   ├── concurrency.test.js       # baseVersion mandatory, WS origin (5)
 │   ├── integrity.test.js         # Verified backups (incl. in-container staging) + boot-time DB integrity (6)
-│   └── e2e/                      # Playwright E2E (17)
-├── scripts/                      # Ops: deploy.sh (build+health+rollback) · backup.sh (verified snapshot) · restore.sh · sqlite-backup.js
-├── docs/                         # DEPLOYMENT.md (self-hosting runbook) · revision-history-and-trash.md · performance-and-data-security-2026-12.md · competitive-analysis*.md · public-deployment-plan.md
+│   └── e2e/                      # Playwright E2E (28)
+├── scripts/                      # Ops: deploy.sh (build+health+rollback) · backup.sh (verified snapshot) · restore.sh · backup-drill.sh · sqlite-backup.js
+├── docs/                         # DEPLOYMENT.md (self-hosting runbook) · batch-2026-12-titles-images-drill.md · revision-history-and-trash.md · performance-and-data-security-2026-12.md · competitive-analysis*.md · public-deployment-plan.md
 ├── Dockerfile                    # Multi-stage (node:20-alpine, non-root)
 ├── docker-compose.yml            # Compose + Caddy; service-level mem_limit/cpus
 ├── Caddyfile                     # Reverse proxy + automatic HTTPS
@@ -87,7 +87,7 @@ docker compose up -d
 
 ```bash
 npm run typecheck                 # tsc --noEmit
-npm test                          # node --test (152 tests)
+npm test                          # node --test (155 tests)
 npm run lint                      # ESLint
 npm run format                    # Prettier
 npm run test:e2e                  # Playwright (requires build first)
@@ -122,7 +122,7 @@ npm run bench                     # Performance benchmark — same-machine befor
 - **Pad access**: 3-tier — public (`ownerUserId=null`), private (owner+invited), legacy (admin-only)
 - **Pad unlock tokens**: bearer tokens for password-protected pads; **header only** (`X-Pad-Token`, comma-separated multi-token OK). Never put unlock tokens in query strings (access/proxy logs). Shared helpers: `extractPadTokens` / `hasValidUnlockToken` in `middlewares/security.ts`; client: `padAuthHeaders()` in `public/js/core.js`
 - **WebSocket**: per-pad rooms, 30s ping/pong heartbeat, per-IP connection limit (10) keyed by `resolveClientIp` (`src/utils/clientIp.ts` — the raw `upgrade` request never passes through Express, so `trust proxy` does not reach it; it applies `TRUST_PROXY_HOPS` itself and normalises IPv6 to /56 with `express-rate-limit`'s `ipKeyGenerator`. A header with fewer addresses than trusted hops is distrusted and falls back to the socket address); locked pads auth via first message `{ type: 'auth', padToken }`; every `applyPatch` re-validates `ws.unlockToken` (close **4403** if invalid). Sockets are counted from the `connection` event (pending) through `finalizeConnection` (live) so the 1.5s auth window can't be used to stack invisible connections. **Every close goes through `safeClose()` (`src/ws/close.ts`)** — `ws` throws a synchronous RangeError on reasons longer than 123 bytes, and an uncaught throw from inside a ws listener trips the process-level `uncaughtException` net (`server.ts`), which shuts the whole instance down; never call `ws.close()` directly
-- **Write access gate** (`WRITE_ACCESS_MODE=gated`): all write paths run through `requireWriteAccess(writeAccessService)` (factory in `middlewares/writeAccess.ts`; admin check resolved per-request internally) + WS re-check on every patch (`4405`). Locked: 14 HTTP + 1 WS = 15 write paths (incl. revision restore, trash restore, trash purge) — a new write endpoint without the gate is a security bug. Client UI: banner (read-only) + header chip (writable: remaining days + release) in `public/js/write-access.js`
+- **Write access gate** (`WRITE_ACCESS_MODE=gated`): all write paths run through `requireWriteAccess(writeAccessService)` (factory in `middlewares/writeAccess.ts`; admin check resolved per-request internally) + WS re-check on every patch (`4405`). Locked: 15 HTTP + 1 WS = 16 write paths (incl. pad rename, revision restore, trash restore, trash purge) — a new write endpoint without the gate is a security bug. Client UI: banner (read-only) + header chip (writable: remaining days + release) in `public/js/write-access.js`
 - **Patch sync**: `diff-match-patch` over WS; per-pad shadow + single in-flight op; pad-scoped offline queue in localStorage; clients send `baseVersion` on every patch and the server nacks on mismatch. **`baseVersion` is MANDATORY on both write paths** (WS `patch` and HTTP `PUT/POST /:id/text`): a write that omits it is rejected (WS → `patch-nack`; HTTP → `409` conflict) instead of being applied against whatever the server currently holds. It used to be optional with the check skipped when absent, which made the concurrency control opt-in — any client could disable it by omitting one field and silently clobber a concurrent edit. Regression tests: `tests/concurrency.test.js` **One diff-only frame per edit** — `patch-ack` returns only `{textVersion, seq}` and the broadcast `patch` frame carries only the diff (the receiver rebuilds the body via `patch_apply` on its shadow; HTTP resync covers apply failures). Never put a full body back into these frames: acking a patch implies the server body equals the sender's `sentText`, and echoing bodies costs a full serialization per keystroke per peer
 - **Presence**: `{type:'presence'}` / `{type:'presence-request'}` frames are relay-only — the server stores nothing and runs no timeouts; per-connection 400ms relay throttle, removal via close broadcast + 35s client-side staleness prune. Chips live in `public/js/presence.js`; remote caret overlay in the textarea is deliberately NOT implemented (plain textarea can't host caret overlays)
 - **Editor writes**: always go through `setEditorText()` in `text-sync.js` so the caret is mapped across the diff; never assign `textarea.value` while an IME composition is active (see below)
@@ -166,7 +166,7 @@ npm run bench                     # Performance benchmark — same-machine befor
 - Do NOT read `process.env` directly in `app.ts` for config — parse it in `config.ts` so malformed values fall back consistently
 - Do NOT modify the `state` shape outside `public/js/core.js` — other modules assign values only through core.js setters (`setWriteAccess`, `setAdminToken`, `setPatchQueue`, ...)
 - Do NOT call `ws.close()` directly anywhere in the server — route every close through `safeClose()` (`src/ws/close.ts`); a long reason throws a synchronous RangeError and kills the process (ESLint-enforced: only `src/ws/close.ts` may call it)
-- Do NOT add a write endpoint without the `requireWriteAccess` gate — 14 HTTP + 1 WS = 15 write paths are locked in gated mode
+- Do NOT add a write endpoint without the `requireWriteAccess` gate — 15 HTTP + 1 WS = 16 write paths are locked in gated mode
 - Do NOT key an IP-based limit on `req.socket.remoteAddress` — behind a proxy every client IS the proxy (it collapsed the whole site into one 10-socket WS bucket). Use `resolveClientIp` / `clientIpKey` (`src/utils/clientIp.ts`)
 - Do NOT cap search results before the permission filter — resolve the accessible + unlocked pad ids first and push them into SQL; a `LIMIT` applied first hides the caller's own pads behind other people's results
 - Do NOT stage the in-container backup verifier outside the app directory (`docker cp` into `/tmp`) — Node resolves `require` from the script's own directory, so from `/tmp` it cannot see `/app/node_modules`; `/app/data/backups/` is pinned by `tests/integrity.test.js`
@@ -209,7 +209,7 @@ See `.env.example`. Key vars:
 A change is complete when:
 1. All code changes are saved to files
 2. `npm run typecheck` passes (0 errors)
-3. `npm test` passes with exit code 0 (152/152)
+3. `npm test` passes with exit code 0 (155/155)
 4. `npm run lint` passes with no new warnings
 5. If security-related: verify CSRF, auth, CSP, and unlock-token header-only behavior
 6. If frontend: verify in browser at relevant breakpoints (desktop + mobile)
