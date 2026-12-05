@@ -85,6 +85,7 @@ function writeRequests(baseUrl, cookie, padId = 1) {
     { name: 'DELETE /api/files (clear)', run: () => call(baseUrl, 'DELETE', '/api/files', { cookie, body: { padId } }) },
     { name: 'PUT /api/pads/:id/text', run: () => call(baseUrl, 'PUT', `/api/pads/${padId}/text`, { cookie, body: { text: 'x' } }) },
     { name: 'POST /api/pads/:id/text', run: () => call(baseUrl, 'POST', `/api/pads/${padId}/text`, { cookie, body: { text: 'x' } }) },
+    { name: 'PATCH /api/pads/:id', run: () => call(baseUrl, 'PATCH', `/api/pads/${padId}`, { cookie, body: { title: 'new title' } }) },
     { name: 'POST /api/pads (create)', run: () => call(baseUrl, 'POST', '/api/pads', { cookie, body: {} }) },
     { name: 'POST /api/pads/:id/password', run: () => call(baseUrl, 'POST', `/api/pads/${padId}/password`, { cookie, body: { password: 'x' } }) },
     { name: 'DELETE /api/pads/:id', run: () => call(baseUrl, 'DELETE', `/api/pads/${padId}`, { cookie }) },
@@ -121,7 +122,7 @@ test('open mode: the gate never fires (no WRITE_REQUIRED responses)', async () =
   }
 });
 
-test('gated mode blocks all 14 HTTP write paths without a grant', async () => {
+test('gated mode blocks all 15 HTTP write paths without a grant', async () => {
   const server = await startServer(GATED_ENV);
   try {
     const { cookie } = await register(server.baseUrl);

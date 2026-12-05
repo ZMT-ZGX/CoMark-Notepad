@@ -84,7 +84,7 @@ test.describe('Basic functionality', () => {
     const download = await downloadPromise;
 
     if (download) {
-      expect(download.suggestedFilename()).toMatch(/^pad-\d+\.md$/);
+      expect(download.suggestedFilename()).toMatch(/\.md$/);
     }
   });
 });

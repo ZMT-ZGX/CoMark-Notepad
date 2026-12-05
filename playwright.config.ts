@@ -22,8 +22,13 @@ import { join } from 'path';
 // Clear any prior run's state, then recreate the (empty) directory so the
 // server can persist its dev SESSION_SECRET and SQLite DB into it on startup.
 const E2E_DATA_DIR = join(__dirname, 'tests', 'e2e', '.e2e-data-dir');
-rmSync(E2E_DATA_DIR, { recursive: true, force: true });
-mkdirSync(E2E_DATA_DIR, { recursive: true });
+// Playwright re-imports this config inside every worker process (and on retries).
+// Only clear the isolated data dir once in the coordinator before webServer starts.
+if (!process.env.E2E_DATA_DIR_READY && process.env.TEST_WORKER_INDEX === undefined) {
+  rmSync(E2E_DATA_DIR, { recursive: true, force: true });
+  mkdirSync(E2E_DATA_DIR, { recursive: true });
+  process.env.E2E_DATA_DIR_READY = '1';
+}
 
 export default defineConfig({
   testDir: './tests/e2e',
@@ -60,6 +65,11 @@ export default defineConfig({
       // frontend auto-reconnect can briefly stack connections. Raise the per-IP
       // WS cap so later tests aren't rejected by the default limit (10).
       MAX_WS_CONNECTIONS_PER_IP: '100',
+      // Let the history spec use a dedicated IP bucket for its seeded requests and browser flows.
+      TRUST_PROXY_HOPS: '1',
+      // Make the second edit a snapshot while leaving the third for rollback to preserve.
+      REVISION_MAX_VERSION_GAP: '2',
+      REVISION_SNAPSHOT_INTERVAL_MS: '600000',
     },
     reuseExistingServer: false,
     timeout: 15_000,

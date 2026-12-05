@@ -474,3 +474,52 @@ test('trash: the trash list only shows pads the caller can manage', async () => 
     await stopServer(server);
   }
 });
+
+test('trash: trash list returns effective title for unlocked pads and hides locked pad titles', async () => {
+  const server = await spawnServer({}, { label: 'trash-title' });
+  try {
+    const { cookie } = await register(server.baseUrl);
+    const explicitPad = await createPad(server.baseUrl, cookie);
+    await putText(server.baseUrl, explicitPad, '# Body line', 0, cookie);
+    assert.equal(
+      (await call(server.baseUrl, 'PATCH', `/api/pads/${explicitPad}`, {
+        cookie,
+        body: { title: '归档计划' },
+      })).status,
+      200
+    );
+    await trashPad(server.baseUrl, explicitPad, cookie);
+
+    const derivedPad = await createPad(server.baseUrl, cookie);
+    await putText(server.baseUrl, derivedPad, '# 推导标题示例\n正文内容', 0, cookie);
+    await trashPad(server.baseUrl, derivedPad, cookie);
+
+    const lockedPad = await createPad(server.baseUrl, cookie);
+    await putText(server.baseUrl, lockedPad, '# Secret body', 0, cookie);
+    assert.equal(
+      (await call(server.baseUrl, 'PATCH', `/api/pads/${lockedPad}`, {
+        cookie,
+        body: { title: '机密标题' },
+      })).status,
+      200
+    );
+    assert.equal(
+      (await call(server.baseUrl, 'POST', `/api/pads/${lockedPad}/password`, {
+        cookie,
+        body: { password: 'secret-trash-password' },
+      })).status,
+      200
+    );
+    await trashPad(server.baseUrl, lockedPad, cookie);
+
+    const trashRes = await call(server.baseUrl, 'GET', '/api/trash', { cookie });
+    assert.equal(trashRes.status, 200);
+    const byId = new Map(trashRes.body.map((item) => [item.id, item]));
+    assert.equal(byId.get(explicitPad)?.title, '归档计划');
+    assert.equal(byId.get(derivedPad)?.title, '推导标题示例');
+    assert.equal(byId.get(lockedPad)?.title, null);
+    assert.equal(byId.get(lockedPad)?.hasPassword, true);
+  } finally {
+    await stopServer(server);
+  }
+});

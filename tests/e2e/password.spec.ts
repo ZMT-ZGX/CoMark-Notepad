@@ -2,6 +2,9 @@ import { test, expect } from '@playwright/test';
 import { join } from 'path';
 
 const AUTH_STATE = join(__dirname, '.auth/state.json');
+const E2E_IP_HEADERS = { 'X-Forwarded-For': '192.0.2.11' };
+
+test.use({ extraHTTPHeaders: E2E_IP_HEADERS });
 
 test.describe('Pad password protection', () => {
   test('set password locks the pad', async ({ page }) => {
@@ -57,8 +60,8 @@ test.describe('Pad password protection', () => {
 
   test('locked pad requires unlock from another user', async ({ browser }) => {
     // User 1 (owner) reuses auth; User 2 registers fresh
-    const ctx1 = await browser.newContext({ storageState: AUTH_STATE });
-    const ctx2 = await browser.newContext();
+    const ctx1 = await browser.newContext({ storageState: AUTH_STATE, extraHTTPHeaders: E2E_IP_HEADERS });
+    const ctx2 = await browser.newContext({ extraHTTPHeaders: E2E_IP_HEADERS });
     const page1 = await ctx1.newPage();
     const page2 = await ctx2.newPage();
 
@@ -71,7 +74,7 @@ test.describe('Pad password protection', () => {
       await page1.click('[data-testid="new-pad"]');
       await expect(page1.locator('.pad-btn')).toHaveCount(beforeCount + 1, { timeout: 5000 });
       await expect(page1.locator('#pad-lock-btn')).toBeVisible();
-      const padId = await page1.locator('.pad-btn').nth(beforeCount).textContent();
+      const tab = await page1.locator('.pad-btn').nth(beforeCount).getAttribute('data-testid');
 
       // Set password
       await page1.click('#pad-lock-btn');
@@ -84,8 +87,8 @@ test.describe('Pad password protection', () => {
       // User 2 opens the app and switches to the locked pad
       await page2.goto('/');
       await expect(page2.locator('#status')).toHaveClass(/online/);
-      await expect(page2.locator(`.pad-btn:has-text("${padId}")`)).toBeVisible({ timeout: 10000 });
-      await page2.click(`.pad-btn:has-text("${padId}")`);
+      await expect(page2.getByTestId(tab!)).toBeVisible({ timeout: 10000 });
+      await page2.getByTestId(tab!).click();
 
       // User 2 should see the unlock modal
       await expect(page2.locator('#unlock-modal')).toBeVisible({ timeout: 10000 });

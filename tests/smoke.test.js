@@ -1922,3 +1922,125 @@ test('WS patch base uses the latest committed body after an HTTP write', async (
     await stopServer(server);
   }
 });
+
+
+test('pad title is independent of body version and searchable across both token paths', async () => {
+  const server = await startServer();
+  try {
+    const registered = await fetchJson(server.baseUrl, '/api/auth/register', { method: 'POST' });
+    const Cookie = registered.response.headers.get('set-cookie').split(';')[0];
+    const headers = { Cookie, 'Content-Type': 'application/json' };
+    const call = (pathname, method, data, extraHeaders = {}) =>
+      fetchJson(server.baseUrl, pathname, {
+        method,
+        headers: { ...headers, ...extraHeaders },
+        body: data === undefined ? undefined : JSON.stringify(data),
+      });
+    const created = await call('/api/pads', 'POST');
+    const padId = created.body.id;
+    const pad = `/api/pads/${padId}`;
+    const saved = await call(`${pad}/text`, 'PUT', { baseVersion: 0, text: '# 第一行正文' });
+    assert.equal(saved.response.status, 200);
+    const getTitle = async (extraHeaders) => {
+      const state = await call('/api/state', 'GET', undefined, extraHeaders);
+      return state.body.pads.find(({ id }) => id === padId).title;
+    };
+    assert.equal(await getTitle(), '第一行正文');
+    const renamed = await call(pad, 'PATCH', { title: '  发布计划   周会  ' });
+    assert.equal(renamed.response.status, 200);
+    assert.equal(await getTitle(), '发布计划 周会');
+    const detail = await call(pad, 'GET');
+    assert.equal(detail.body.textVersion, saved.body.textVersion);
+    assert.equal(detail.body.text, '# 第一行正文');
+    for (const query of ['发布计划', '周会', '发布计划 周会']) {
+      const search = await call(`/api/search?q=${encodeURIComponent(query)}`, 'GET');
+      assert.equal(search.body.results.find(({ id }) => id === padId)?.title, '发布计划 周会');
+    }
+    assert.equal((await call(pad, 'PATCH', { title: '字'.repeat(81) })).response.status, 400);
+    const otherUser = await fetchJson(server.baseUrl, '/api/auth/register', { method: 'POST' });
+    assert.equal((await call(pad, 'PATCH', { title: '其他标题' }, {
+      Cookie: otherUser.response.headers.get('set-cookie').split(';')[0],
+    })).response.status, 403);
+    const locked = await call(`${pad}/password`, 'POST', { password: 'test-only-passphrase' });
+    const auth = { 'X-Pad-Token': locked.body.token };
+    assert.equal(await getTitle(), null);
+    assert.equal(await getTitle(auth), '发布计划 周会');
+    const query = `/api/search?q=${encodeURIComponent('发布计划')}`;
+    assert.deepEqual((await call(query, 'GET')).body.results, []);
+    assert.equal((await call(query, 'GET', undefined, auth)).body.results[0].title, '发布计划 周会');
+    assert.equal((await call(pad, 'PATCH', { title: null })).response.status, 403);
+    assert.equal((await call(pad, 'PATCH', { title: null }, auth)).response.status, 200);
+    assert.equal(await getTitle(auth), '第一行正文');
+    assert.deepEqual((await call(query, 'GET', undefined, auth)).body.results, []);
+  } finally {
+    await stopServer(server);
+  }
+});
+
+test('pad title survives FTS debounce after body edits and derived-title broadcast omits title', async () => {
+  const server = await startServer({ FTS_SYNC_DEBOUNCE_MS: '150' }, { bootstrap: false });
+  let peer;
+  try {
+    const reg = await fetchJson(server.baseUrl, '/api/auth/register', { method: 'POST' });
+    const Cookie = reg.response.headers.get('set-cookie').split(';')[0];
+    const headers = { Cookie, 'Content-Type': 'application/json' };
+    const created = await fetchJson(server.baseUrl, '/api/pads', { method: 'POST', headers });
+    const padId = created.body.id;
+
+    peer = await new Promise((resolve, reject) => {
+      const socket = new WebSocket(`${server.wsUrl}/?pad=${padId}`, {
+        headers: { Cookie, Origin: server.baseUrl },
+      });
+      const messages = [];
+      socket.on('message', (raw) => messages.push(JSON.parse(String(raw))));
+      socket.once('open', () => resolve({ socket, messages, wsId: null, padId, drain() { messages.length = 0; } }));
+      socket.once('error', reject);
+    });
+    await waitForMessage(peer, (msg) => msg.type === 'hello');
+    peer.drain();
+
+    const firstWrite = await fetchJson(server.baseUrl, `/api/pads/${padId}/text`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ text: '# 初始首行\n正文', baseVersion: 0 }),
+    });
+    assert.equal(firstWrite.response.status, 200);
+
+    const frame = await waitForMessage(
+      peer,
+      (msg) => msg.type === 'pad-updated' && msg.pad?.id === padId,
+      2000
+    );
+    assert.equal('title' in frame.pad, false, 'broadcast frame must not leak title');
+
+    const renamed = await fetchJson(server.baseUrl, `/api/pads/${padId}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ title: '周会纪要' }),
+    });
+    assert.equal(renamed.response.status, 200);
+
+    const secondWrite = await fetchJson(server.baseUrl, `/api/pads/${padId}/text`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ text: '# 改动后的首行\n继续补充正文', baseVersion: firstWrite.body.textVersion }),
+    });
+    assert.equal(secondWrite.response.status, 200);
+
+    // Wait past FTS_SYNC_DEBOUNCE_MS so flushSearchSync runs and must preserve pad_search.title.
+    await delay(350);
+
+    for (const q of ['周会', '周会纪要']) {
+      const search = await fetchJson(server.baseUrl, `/api/search?q=${encodeURIComponent(q)}`, { headers: { Cookie } });
+      assert.equal(search.response.status, 200);
+      assert.equal(
+        search.body.results.find(({ id }) => id === padId)?.title,
+        '周会纪要',
+        `query "${q}" should keep matching explicit title after FTS flush`
+      );
+    }
+  } finally {
+    if (peer) await closeClient(peer);
+    await stopServer(server);
+  }
+});
