@@ -2,6 +2,43 @@
 
 All notable changes to this project are documented in this file. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.6.0] - 2026-12-05
+
+> 为了什么：紧跟 `microsoft/markitdown` 上游格式修复、压低转换 Worker 内存与冷启动开销、清理仓库历史遗留与失效外链，并重写中英文 GitHub 介绍页。MINOR 版本：增强转换兼容性并精简包结构，无破坏性协议变更。门禁：集成测试 **162/162**、E2E **28/28**。
+
+### 转换器同步：`microsoft/markitdown` `v0.1.8b1` → `v0.1.10`（2026-12-03）
+
+逐项核对 `microsoft/markitdown` 从 `v0.1.8b1`（68 个提交）到最新 `v0.1.10` 的全部变更：上游大量改动面向 YouTube/Wikipedia/RSS/EPUB/MSG/Azure Content Understanding/OCR 插件/MCP Server，均不在 CoMark 本地 14 扩展名转换范围内；以下 **5 项**直接适用于本项目的格式修复已同步至 `convert-worker.js`，另有 **3 项**验证已天然具备并补齐对应上游回归断言：
+
+1. **CSV 纯 CR 行尾解析（`markitdown#2412`）** — `parseCsv()` 原先仅在 `\n` 分行并忽略 `\r`，导出自旧版 Mac Excel 的纯 `\r` CSV 会塌成单行。现统一支持 `\r\n`、`\r` 与 `\n` 行尾。
+2. **CSV 反斜杠+竖线转义（`markitdown#2464`）** — `escapeTableCell()` 改用 `/(?<!\\)(\\*)\|/g`，先将紧邻 `|` 的前导反斜杠加倍再转义 `|`，避免字面 `a\|b` 还原出错及正则回溯。
+3. **CSV 批量清理外层/表头后空行（`markitdown@f0c5d01`）** — `trimOuterBlankRows()` 由逐行 `shift`/`splice`（$O(n^2)$）改为指针定位 + 三段批量 `splice`（$O(n)$）。
+4. **HTML `<img data-src>` 优先于占位 `data:` URI（`markitdown#2417`）** — 懒加载网页常见 `src="data:image/gif;base64,..."` 占位图配真实 `data-src`；`safeImage` 规则现优先选用 `data-src` 后再做危险协议（`javascript:`/`data:`/`vbscript:`）过滤。
+5. **HTML 保留 `<strike>` 与内联 `line-through` 删除线（`markitdown#2342`）** — 新增 `strikeCompat` 规则，将 `<strike>` 与 `style="text-decoration: ...line-through..."` 转为 `~~...~~`。
+6. **已核对并补齐上游回归断言（无需改逻辑）**：`markitdown#2430`（CSV 按最宽行补齐列数，已有实现）、`markitdown#2427`/`#2442`（PPTX 空标题不输出 `##`、仅含页码/空白的 notesSlide 不输出 `Notes:`，已有实现）。
+7. **归档/PDF 资源限制对照（`markitdown#2947`/`#2951`）**：CoMark `convert-worker.js` 已有两层 ZIP 炸弹流式校验（上限跟随 `CONVERT_MAX_BYTES`）与 `CONVERT_WORKER_HEAP_MB` + `CONVERT_TIMEOUT_MS` 隔离，无需照搬 Python `pdfminer` 字符预算参数。
+
+### 性能与系统占用优化（同机实测）
+
+1. **`convert-worker.js` 按格式懒加载重依赖** — 移除顶层对 `mammoth`、`pdf-parse`、`turndown`、`@joplin/turndown-plugin-gfm`、`read-excel-file/node`、`adm-zip` 的同步 `require`（实测全部加载耗时 `312 ms`、基线 RSS 从 `47.5 MB` 升至 `118.5 MB`，即 `+71 MB`）。改造后轻量格式（CSV / TXT / JSON / XML / YAML / 图片）不再加载任何重型解析库，单 Worker 转换耗时实测对比：
+   - `csv-1`（首次启动）：`152.9 ms` → **`14.0 ms`**（**-91%**）
+   - `csv-2`（热缓存）：`71.1 ms` → **`11.9 ms`**（**-83%**）
+   - `html-1`（仅按需加载 Turndown）：`72.4 ms` → **`23.0 ms`**（**-68%**）
+   - `tests/convert.test.js` 全套 **27** 个测试总耗时从数秒降至 **1.02 s**。
+2. **`convertService.ts` 独立 `ArrayBuffer` 零拷贝移交** — `_convertInWorker` 对独占底层 `ArrayBuffer` 的上传缓冲通过 `Worker(..., { transferList: [buffer.buffer] })` 直接转移所有权，消除大文件跨线程结构化克隆时的主进程+Worker 双份内存峰值。
+3. **`logger.ts` `pino-pretty` 安全解析防呆** — 非生产环境下先用 `require.resolve('pino-pretty')` 校验存在性再启用美化传输，避免裁剪镜像或精简安装遗漏 `NODE_ENV=production` 时启动报错。
+
+### 精简与清理
+
+- **移除硬编码定制链接与失效字体请求** — 清理 `public/index.html` 顶部的 `English Hub` 返回链接与持续 404 的 `/fonts/misans/misans.css` 引用，同步删除 `public/style.css` 对应样式与 `public/js/core.js` 未使用的 `previewTargetId` 状态字段（资源缓存版本号递增至 `style.css?v=26` / `app.js?v=22`）。
+- **`pino-pretty` 移至 `devDependencies`** — 生产环境输出 JSON 结构化日志，配合 `logger.ts` 安全解析防呆，生产镜像经 `npm prune --omit=dev` 不再打包开发环境日志美化依赖。
+- **清理过时根目录草稿** — 移除早期单文件阶段遗留的 `code-review.md` 与 `context.md`。
+
+### 文档与测试
+
+- **双语 GitHub 介绍页重写** — 重写 [README.md](README.md)（简体中文）并新增 [README.en.md](README.en.md)（英文），顶部互链；精简冗余历史流水账，补全核心定位、架构图、快捷键与 API 概览。
+- **新增转换回归测试 7 例**（`tests/convert.test.js` 20 → **27**，全量集成测试 155 → **162/162**）：覆盖 `markitdown#2412/#2430/#2464/#2417/#2342/#2427/#2442` 与 `Worker transferList` 零拷贝移交验证。
+
 ## [1.5.0] - 2026-12-05
 
 > 为了什么：把「Pad 名字、粘贴截图、容器真恢复、关键交互 E2E」四块缺口补齐并纳入发布门禁。MINOR 版本：新增用户可见功能（Pad 显式/推导标题、粘贴图片走附件 + 正文 Markdown 预览）与真实容器演练 CI，无破坏性协议变更。门禁：集成测试 **155/155**、E2E **28/28**。设计细节见 `docs/batch-2026-12-titles-images-drill.md`。

@@ -47,7 +47,7 @@ collab-notepad/
 │   └── style.css
 ├── convert-worker.js             # Worker thread: file → Markdown
 ├── bench/                        # run.js — performance benchmark (`npm run bench`; NOT a test, not in CI)
-├── tests/                        # 155 integration tests (node --test)
+├── tests/                        # 162 integration tests (node --test)
 │   ├── helpers.js                # Shared harness: spawnServer / stopServer / stopServerKeepData / installOriginFetch (NOT a test file)
 │   ├── identity.test.js          # Auth & access control (36)
 │   ├── smoke.test.js             # Core API, WebSocket, R8 search regressions (42)
@@ -87,7 +87,7 @@ docker compose up -d
 
 ```bash
 npm run typecheck                 # tsc --noEmit
-npm test                          # node --test (155 tests)
+npm test                          # node --test (162 tests)
 npm run lint                      # ESLint
 npm run format                    # Prettier
 npm run test:e2e                  # Playwright (requires build first)
@@ -127,7 +127,7 @@ npm run bench                     # Performance benchmark — same-machine befor
 - **Presence**: `{type:'presence'}` / `{type:'presence-request'}` frames are relay-only — the server stores nothing and runs no timeouts; per-connection 400ms relay throttle, removal via close broadcast + 35s client-side staleness prune. Chips live in `public/js/presence.js`; remote caret overlay in the textarea is deliberately NOT implemented (plain textarea can't host caret overlays)
 - **Editor writes**: always go through `setEditorText()` in `text-sync.js` so the caret is mapped across the diff; never assign `textarea.value` while an IME composition is active (see below)
 - **FTS5 search**: `pad_search` virtual table (trigram) + insert/delete triggers only — the per-update trigger was removed in favour of a **throttled per-pad sync** (`FTS_SYNC_DEBOUNCE_MS`, default 1200ms; batched flush in `db/pads.ts`, boot-time `reconcileSearchIndex()`, shutdown `flushSearchSyncNow()`). The pads row itself is written synchronously on every edit — do not "optimize" this into a write debounce (tests SIGKILL the server; only the index may lag). Search may trail edits by up to the debounce window; `/api/search` with access filtering + unlock gating; snippet delimiters are private-use `U+E000`/`U+E001` (client escapes then restores `<mark>`) — never raw HTML from FTS
-- **File conversion**: in-worker with configurable heap (`CONVERT_WORKER_HEAP_MB`, default 512MB) and concurrency (`CONVERT_MAX_CONCURRENT`, default 3), 60s timeout; default **100MB** (`CONVERT_MAX_BYTES`). Peak memory = concurrency × worker heap, and the file being converted is briefly held **twice** (main process + the structured-clone copy handed to the worker). This total must fit inside the container memory limit. **Archive guard is two-layer** (`assertSafeArchive` in `convert-worker.js`): declared-size pre-flight + streaming decompression verification (zlib pipe, cumulative cap, chunks discarded) — `CONVERT_MAX_BYTES` is injected via `workerData.maxBytes`, so both layers move with the config. The read-excel-file grandchild worker is unreachable — never assume `resourceLimits` bounds it; the archive guard does
+- **File conversion**: in-worker with configurable heap (`CONVERT_WORKER_HEAP_MB`, default 512MB) and concurrency (`CONVERT_MAX_CONCURRENT`, default 3), 60s timeout; default **100MB** (`CONVERT_MAX_BYTES`). Heavy parsers (`mammoth` / `pdf-parse` / `read-excel-file` / `turndown` / `adm-zip`) are lazy-loaded per format, and standalone `ArrayBuffer` inputs are transferred via `transferList` (zero-copy handoff) when unpooled. Peak memory stays bounded by concurrency × worker heap + `buffer` (cloning only when pooled). **Archive guard is two-layer** (`assertSafeArchive` in `convert-worker.js`): declared-size pre-flight + streaming decompression verification (zlib pipe, cumulative cap, chunks discarded) — `CONVERT_MAX_BYTES` is injected via `workerData.maxBytes`, so both layers move with the config. The read-excel-file grandchild worker is unreachable — never assume `resourceLimits` bounds it; the archive guard does
 - **Conversion semantics benchmark** — `convert-worker.js` is hand-written (mammoth / pdf-parse / read-excel-file / turndown), and its per-format behaviour is benchmarked against **microsoft/markitdown** (the project briefly used `markitdown-ts`, removed in 46bfced). When markitdown ships fixes, port the RELEVANT ones to the worker (behavior + worker tests mirroring the upstream assertions), and record the per-item verdict in CHANGELOG. Do NOT re-add a markitdown dependency — the npm TS port is stale; the reference is the Python repo. `npm outdated` guards the converter's own libraries
 - **Aggregate storage quotas**: `MAX_STORAGE_BYTES` (instance) / `MAX_STORAGE_BYTES_PER_USER` (account) are checked **before** the upload rename (`fail()` cleans the `.part`); a rejected upload must leave nothing on disk
 - **Health probes**: `/api/health` is **liveness only — it must never touch the database** (Docker restarts the container after repeated failures, so a busy SQLite checkpoint must not kill a healthy process). `/api/health/ready` is readiness: it queries SQLite and returns `pads` / `files`, 503 if the DB is unreachable **or failed the boot-time integrity check**
@@ -209,7 +209,7 @@ See `.env.example`. Key vars:
 A change is complete when:
 1. All code changes are saved to files
 2. `npm run typecheck` passes (0 errors)
-3. `npm test` passes with exit code 0 (155/155)
+3. `npm test` passes with exit code 0 (162/162)
 4. `npm run lint` passes with no new warnings
 5. If security-related: verify CSRF, auth, CSP, and unlock-token header-only behavior
 6. If frontend: verify in browser at relevant breakpoints (desktop + mobile)
