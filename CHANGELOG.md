@@ -2,6 +2,43 @@
 
 All notable changes to this project are documented in this file. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.8.0] - 2026-12-08
+
+> 为了什么：围绕自托管公网部署安全性、低开销高并发性能与零冗余架构做一次系统性收口与全栈安全漏洞清零。MINOR 版本：包含安全默认策略与依赖基线升级（DOMPurify 3.5.1、Node >=22.3.0、`.env.example` 默认 `gated`、撤回邀请豁免写门控、`X-Admin-Token` 纯内存化、界面开放邀请/成员/昵称入口），门禁：集成测试 **81/81**（10 套件聚合去冗）、Playwright E2E **28/28**、`npm audit` **0** 漏洞。
+
+### 安全加固与缺陷修复（全栈）
+
+- **后端鉴权、校验与路由边界**（[src/middlewares/](src/middlewares/)、[src/routes/](src/routes/)、[src/validators/](src/validators/)）：
+  - 文件下载由 MIME 黑名单收紧为安全白名单并强制 `Cache-Control: private, no-store`，异常回退清理敏感响应头；`DELETE /api/files/:id` 鉴权先于解锁校验。
+  - 规范化 `EXPLICIT_PUBLIC_ORIGIN`、空 Origin fail-closed 拦截、补全 `127.0.0.0/8` 与 hex IPv6-mapped IPv4 私网识别，并在披露 Pad 锁状态前校验访问权限；`parseCookies` 按 RFC 6265 取首值，`isAdmin` 双方先 SHA-256 哈希再常量时间比对。
+  - 收紧 `expiresInDays`（`>= 1` 且上限截断）、注销 Token 按实际过期时间写入吊销表、限制无主文件回退删除权；`NumberField`/`parsePositiveIntId` 引入安全整数与上界防护，健康探针豁免通用限流，`/api` 统一返回 JSON 404，关停期间按库完整性保护收口并补全超时 `.part` 临时文件清理。
+  - `DELETE /api/invitations/:token` 从 `writeGate` 豁免，保证权限过期或主动释放写权限的用户仍可撤回自己发出的邀请（写门控路径调整为 14 条 HTTP + WS `patch`）。
+- **数据层、服务与 WebSocket**（[src/db/](src/db/)、[src/services/](src/services/)、[src/ws/](src/ws/)）：
+  - SQLite 正文/密码更新强制 `AND deleted_at IS NULL` 与密码 CAS 约束，补齐原子 `purgeTrashedPad(id)`，限制预编译语句缓存规模并防止重复索引调度。
+  - 上传写配额改在流式落盘早期校验、修复 `FileService` `.part` 句柄泄漏、Worker 超时终止显式等待（2s race）与 `file-added` 按私有 Pad 权限过滤广播；修复 `patchReceipts` 按 `padId:userId:opId` 隔离与 `WriteAccessService` 毫秒阈值/不降级高权限问题。
+  - WebSocket 增加跨连接补丁令牌桶、会话/授权过期断连（`4401`/`4404`/`text_too_long`）、锁握手占用至 `close` 与 2s 强制回收、心跳单连接异常隔离与单帧/控制帧限流。
+- **Worker 与运维配置**（[convert-worker.js](convert-worker.js)、[scripts/](scripts/)、[Dockerfile](Dockerfile)、[docker-compose.yml](docker-compose.yml)、[Caddyfile](Caddyfile)）：
+  - Worker 先校验 ZIP 条目上限、按实际解压字节约束膨胀率、构建纯净 ZIP 时跳过冗余缓存、拦截稀疏 XLSX 超大坐标炸弹（`assertSafeXlsxWorksheetXml`）、修复线性行尾裁剪与 PPTX XML 解析、`sanitizeMarkdownUrl` 与动态反引号围栏、EXIF TIFF 指针越界防护以及 PDF 禁用 `isEvalSupported`。
+  - 加固备份/恢复/部署脚本参数校验与容器最小权限，移除 [docker-compose.yml](docker-compose.yml) 中误覆盖资源上限的重复 YAML 键。
+- **前端预览、同步与交互修复**（[public/js/](public/js/)、[public/index.html](public/index.html)、[public/style.css](public/style.css)）：
+  - 升级浏览器端 DOMPurify 至 `3.5.1`（SHA-512 校验），限制危险标签/属性、过滤链接协议与内部哈希跳转、保留离线粘贴栅格图渲染与任务列表复选框、去重并发加载附件图片并设 2MB 预览上限。
+  - 同步层实现锁定 Pad 队列 fail-closed、`hello` 后才公告恢复同步、连接/Pad 作用域隔离、>180K 补丁回落 HTTP、4xx 非重试止损、`applyPatchNack` 三路合并、有序 `pendingRemoteOps` 队列、`baseText`/`baseVersion` 离线持久化及 `beforeunload`+`pagehide` 协同刷新。
+  - 历史/成员/搜索/标签菜单全量迁移为纯 DOM API 构造（零 `innerHTML` 拼接），补齐并发请求序号门控、弹窗焦点陷阱与 iOS 滚动锁、只读态拖拽/粘贴/快捷键拦截、`gestures.js` 改用被动原生触摸滑动并修复移动端顶栏与暗色对比度。
+
+### 精简与性能优化
+
+- 移除运行时未使用的 `zod`（[package.json](package.json) / [package-lock.json](package-lock.json)）与未使用的 `@types/better-sqlite3`、`src/auth/password.ts`、`src/db/migrate.ts`、`src/db/store.ts` 等历史遗留模块与过时规划文档，统一由零依赖 [src/validators/schema.ts](src/validators/schema.ts) 承担入参校验。
+- 重构并整合 10 个集成测试套件（消除重复服务器拉起与串行等待），补齐认证/文件/软删除/404 与 Worker 防护回归用例（共 **81** 项集成测试 + **28** 项 E2E 测试，覆盖不变、耗时显著下降）。
+
+### 依赖、运维与 CI 基线升级
+
+- 运行环境与镜像升级为 **Node.js `>=22.3.0`**；[Dockerfile](Dockerfile) 基础镜像（`node:22-alpine`）与 [docker-compose.yml](docker-compose.yml) Caddy 镜像（`caddy:2-alpine`）全部锁定 SHA-256 digest；[ci.yml](.github/workflows/ci.yml) 将 GitHub Actions 锁定至 `v4.4.0` commit SHA 并收敛测试矩阵为 Node 22。
+- 扩展 [eslint.config.mjs](eslint.config.mjs) 与 `npm run lint` 覆盖后端 `src/`、前端 [app.js](public/app.js)/[public/js/](public/js/)、[convert-worker.js](convert-worker.js) 及 `scripts/`。
+
+### 产品入口与配置
+
+- [.env.example](.env.example) 默认示例调整为 `WRITE_ACCESS_MODE=gated`；[index.html](public/index.html) 正式开放顶栏 `#invite-btn` / `#members-btn` / `#profile-btn` 按钮（同步收紧移动端顶栏尺寸并刷新静态资源版本至 `style.css?v=28`、`purify.min.js?v=3.5.1`、`app.js?v=24`）；[write-access.js](public/js/write-access.js) 将 `X-Admin-Token` 改为纯内存持有。
+
 ## [1.7.0] - 2026-12-05
 
 > 为了什么：将前端全面升级为 Google Material Design 3 风格并深度适配 Android 与 iOS 移动设备，同时完成全栈安全与并发缺陷审计加固。MINOR 版本：新增完整移动端体验与安全防御能力，无破坏性协议变更。门禁：集成测试 **170/170**、E2E **28/28**。

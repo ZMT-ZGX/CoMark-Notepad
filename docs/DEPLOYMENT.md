@@ -26,6 +26,8 @@ cp .env.example .env
 # 必填两项：
 #   SESSION_SECRET  —— openssl rand -hex 32
 #   PUBLIC_ORIGIN   —— https://notepad.example.com
+# 注意：.env.example 默认 WRITE_ACCESS_MODE=gated；首次部署请顺手填写
+#   WRITE_PASSPHRASES 或 ADMIN_TOKEN（纯受信局域网可改回 open）。
 chmod 600 .env          # .env 含会话签名密钥，禁止其他用户读取
 
 # 把 Caddyfile 里的 notepad.example.com 换成你的域名（Caddy 依据它申请证书）
@@ -274,7 +276,28 @@ docker compose logs comark-notepad | grep -i 'heap\|oom'
 - [ ] 设置 `ADMIN_TOKEN` 以便应急管理
 - [ ] `TRUST_PROXY_HOPS=1`（已在 compose 设置）；若置 0，限流与每 IP 的 WebSocket 上限
       会把所有用户算成同一个 IP
-- [ ] 定期 `docker compose pull caddy` 或直接固定 Caddy 镜像摘要
+- [ ] 定期 `docker compose pull caddy`（`docker-compose.yml` 已默认固定 Caddy 镜像 digest）
+
+### 公网团队写权限门控（WRITE_ACCESS_MODE=gated）
+
+未配置该变量时运行时默认回退为 `open`（适用于单人或纯局域网开发）；`.env.example` 已默认设为 `gated`，此时除管理面与撤回自己邀请（`DELETE /api/invitations/:token`）外的全部 14 条 HTTP 写路径及 WS `patch` 均会拦截无授权请求：
+
+| 层级 | 获得方式 | 有效期 | 权限 |
+| --- | --- | --- | --- |
+| 访客 Reader | 打开页面自动注册 | 会话期 | 读取有权限 Pad、下载、搜索、解锁加密 Pad |
+| 持令写 Writer | 兑换团队口令 | 默认 7 天（滑动续期） | 全部写操作 |
+| 信任成员 Trusted | 管理员授予 | 永久（可撤销） | 全部写操作，无需口令 |
+| 管理员 Admin | `X-Admin-Token` 请求头 | — | 以上全部 + 成员管理 |
+
+| 环境变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `WRITE_ACCESS_MODE` | 运行时 `open` / `.env.example` `gated` | `open` \| `gated`，公网部署应保持 `gated` |
+| `WRITE_PASSPHRASES` | 无 | `口令[:天数]`，逗号分隔；`:0` 使用默认 TTL |
+| `WRITE_GRANT_TTL_DAYS` | `7` | 口令兑换有效期（天） |
+| `WRITE_GRANT_RENEW_THRESHOLD_DAYS` | `5` | 剩余少于此天数自动续满 |
+| `ADMIN_TOKEN` | 无 | 管理员令牌（与成员口令均使用常量时间比对） |
+
+- **设计要点**：`POST /api/pads/:id/unlock` 归为只读解锁，允许访客查看已知口令的加密 Pad；WebSocket 握手不传 `X-Admin-Token`，管理员编辑时在成员面板为自己授予 Trusted 权限即可；公网轻量服务器（约 5 人团队 + 100MB 附件）参考 2C4G 与 5–10Mbps 上行带宽，国内服务器配合自定义域名需提前完成 ICP 备案（或使用免备案海外地域节点）。
 
 ---
 

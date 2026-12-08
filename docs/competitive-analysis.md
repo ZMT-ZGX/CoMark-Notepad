@@ -393,3 +393,25 @@ CoMark 的赛道可拆成五个可量化因子，权重按"是不是同一件事
 | Memos | 1 | 5 | 5 | 2 | 5 | **62** |
 
 > 注：本表用于说明排序依据，**不是对项目优劣的评价**——Memos 与 SiYuan 的产品完成度远高于 CoMark，只是可借鉴点与本项目当前的痛点重合较少。
+
+---
+
+## 8. 源码级对标摘要与不采纳项
+
+> 整合自源码逐行对照笔记（对象：HedgeDoc 3.x / Etherpad / Yjs / Docmost / Memos / SilverBullet），记录影响当前实现的关键取舍。
+
+### 8.1 已吸收或确认的工程借鉴
+
+| 方向 | 对标参考 | 本项目落地方案 |
+| --- | --- | --- |
+| 增量同步与轻量 ACK | Etherpad `PadMessageHandler.ts`（`ACCEPT_COMMIT` 只回版本号 + `baseRev`）；Yjs 防错位指南 | 每条 patch 强制带 `baseVersion`，`patch-ack` 仅回 `{textVersion, seq}`，离线重连收拢为单一聚合 diff |
+| 节流索引与快照 | HedgeDoc `realtime-note.service.ts`（定时快照）；Docmost 增量搜索思想 | 正文同步落盘但 FTS5 / 引用索引节流批量刷新；修订历史采用节流全量快照而非 patch 链 |
+| 附件生命周期与原子写 | Docmost 先鉴权再落盘 + 物理删除顺序；Memos 内容引用保护；SilverBullet 临时文件 `rename` | 上传校验写入 `.part` 原子 `rename`；`pad_file_refs` 保护被正文引用的附件免受 TTL 误删；删除先清权限再落盘 |
+| 轻量易失 Presence | Yjs awareness（独立易失通道、节流心跳与超时清理） | 纯中继 `{type:'presence'}` 帧，400ms 节流广播 + 35s 客户端超时裁剪，服务端不落库 |
+| 细粒度限流与锁定 | SilverBullet `LockoutTimer`；Docmost 分路由限流桶；Etherpad 消息速率限制 | 登录/解锁与邀请等路由独立限流桶；WS 消息级限流（超限关闭 `4001`） |
+| 重连退避与关闭码段 | y-websocket 退避与语义关闭码段 | 指数退避重连，定义 `4401`–`4405` 业务拒绝关闭码 |
+
+### 8.2 明确不采纳项
+
+- **不引入 Yjs / CRDT 协同内核**：局域网与小团队中低并发场景下，DMP + `baseVersion` 乐观并发足以满足协作需求；全面替换为 CRDT 与二进制 update compaction 会带来整套同步协议、编辑器组件与存储 schema 的重写成本，投入产出比不划算。
+- **不引入 Postgres / Redis**：单进程 + SQLite WAL（`busy_timeout=5000`、`synchronous=NORMAL`）与进程内去重/节流足以覆盖单机自托管规模，重点在控制写入放大而非更换存储引擎。

@@ -2,7 +2,7 @@
 
 > **状态**:设计完成,待实施(v2 整合版)
 > **优先级**:P0(公网多用户下唯一"出事不可逆"的缺口)
-> **依据**:`docs/competitive-analysis.md` P2-1、`docs/oss-gap-analysis.md` §P1、`docs/competitive-analysis-code-level.md` Etherpad/HedgeDoc 对照、2026-11-20 GitHub 实地调研(DumbPad/flatnotes/Papyra)
+> **依据**:`docs/competitive-analysis.md`（P2-1 与 §8 Etherpad/HedgeDoc 对照）、2026-11-20 GitHub 实地调研(DumbPad/flatnotes/Papyra)
 > **文档性质**:本文内嵌轻量 Spec(§4),可直接作为后续编码的行为契约;无独立 spec 文件,如后续拆分请同步 §4
 > **版本**:v2(2026-11-20)— v1 全量保留,整合 GitHub 调研新增 Feature B(R7/R8、R2 增强),整合说明见 §0
 
@@ -29,7 +29,7 @@
 
 ### 0.4 与既有调研文档的关系
 
-`docs/` 下三份竞品分析(2026-09 快照)覆盖重量级项目(HedgeDoc/Etherpad/SiYuan/Memos);GitHub 实地调研补充了同量级直接竞品(DumbPad/flatnotes/Papyra)。两者结论互补、无冲突——前者支撑了 v1 的「快照 + 软删」主干,后者补足了直达/搜索/预览的产品形态细节。
+`docs/` 下的竞品分析文档（[competitive-analysis.md](competitive-analysis.md) 含 §8 源码级对标）覆盖重量级项目(HedgeDoc/Etherpad/SiYuan/Memos);GitHub 实地调研补充了同量级直接竞品(DumbPad/flatnotes/Papyra)。两者结论互补、无冲突——前者支撑了 v1 的「快照 + 软删」主干,后者补足了直达/搜索/预览的产品形态细节。
 
 ---
 
@@ -50,9 +50,9 @@
 | 来源 | 做法 | 本项目取舍 |
 |---|---|---|
 | Etherpad(`competitive-analysis.md:77`) | 服务端保存 revision 历史,客户端基于旧版本变换 | 借鉴"服务端留快照",不引入 changeset rebase |
-| HedgeDoc(`competitive-analysis-code-level.md:28`) | 全量 content + 相邻 patch + state vector | 只取全量快照,省掉 patch 链复杂度 |
+| HedgeDoc(`competitive-analysis.md` §8) | 全量 content + 相邻 patch + state vector | 只取全量快照,省掉 patch 链复杂度 |
 | HedgeDoc revisions | 可按时间点回看 | 借鉴 UI 形态(版本列表 + 时间 + 作者) |
-| SiYuan / Memos(`oss-gap-analysis.md:233-234`) | 回收站软删 + 30 天保留 | 直接采纳 |
+| SiYuan / Memos | 回收站软删 + 30 天保留 | 直接采纳 |
 | DumbPad(v2,GitHub 实地调研) | URL 直达记事本(`?id=`)+ 浏览器前进后退导航 | 借鉴导航形态;因本项目为纯静态托管,改 hash 路由(AD8) |
 | DumbPad(v2) | fuse.js 客户端 fuzzy 搜索 | 借鉴"模糊命中"诉求;因需全量正文进前端,改用 FTS5 前缀匹配(AD9) |
 | DumbPad / flatnotes(v2) | 修订/历史内容可回看 | 采纳为 R2 增强:单条快照正文预览端点(AD10) |
@@ -770,10 +770,8 @@ UPDATE pads SET deleted_at = NULL WHERE deleted_at IS NOT NULL;
 - `tests/helpers.js:71-119` — 测试 harness
 
 **项目文档**
-- `docs/competitive-analysis.md:77, 228-229, 337` — Etherpad revision、P2-1 原型
-- `docs/oss-gap-analysis.md:219, 228, 233-234` — 差距与回收站建议
-- `docs/competitive-analysis-code-level.md:28-40` — HedgeDoc/Etherpad 快照与 changeset 对照
-- `docs/public-deployment-plan.md:108` — 公网后续项登记
+- `docs/competitive-analysis.md`（77, 228-229, 337, §8 — Etherpad revision、P2-1 与 HedgeDoc 快照对照）
+- `docs/DEPLOYMENT.md` §8 — 公网部署与写权限门控
 - `AGENTS.md:95-154, 178-194` — 代码约定、写路径红线与 Definition of Done
 
 **外部调研(v2)**

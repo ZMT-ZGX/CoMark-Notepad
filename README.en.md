@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/ZMT-ZGX/CoMark-Notepad/actions/workflows/ci.yml/badge.svg)](https://github.com/ZMT-ZGX/CoMark-Notepad/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Node](https://img.shields.io/badge/node-%3E%3D20.16-brightgreen)](package.json)
+[![Node](https://img.shields.io/badge/node-%3E%3D22.3-brightgreen)](package.json)
 [![Release](https://img.shields.io/github/v/tag/ZMT-ZGX/CoMark-Notepad)](https://github.com/ZMT-ZGX/CoMark-Notepad/tags)
 
 Open a browser and start writing immediately — no account sign-up, no cloud dependency, and zero frontend build steps. Built for local networks, study groups, and small self-hosted teams.
@@ -17,8 +17,8 @@ Open a browser and start writing immediately — no account sign-up, no cloud de
 
 Most self-hosted note apps are either heavyweight stacks (requiring PostgreSQL, Redis, and complex rich-text CRDT servers) or barebones scratchpads without file sharing, access control, or revision recovery. **CoMark sits cleanly in the middle:**
 
-- **Single process + SQLite**: Runs on Node.js 20.16+ and `better-sqlite3` (WAL + FTS5). Start developing with `npm run dev`, or deploy to production with Docker Compose + Caddy automatic HTTPS.
-- **LAN-first & offline-ready**: Every frontend vendor asset (`diff-match-patch`, `marked`, `DOMPurify`, `hotkeys-js`, `AlloyFinger`) is self-hosted under `public/vendor/`. Offline edits are queued per pad in `localStorage` and flushed in order on reconnect.
+- **Single process + SQLite**: Runs on Node.js 22.3+ and `better-sqlite3` (WAL + FTS5). Start developing with `npm run dev`, or deploy to production with Docker Compose + Caddy automatic HTTPS.
+- **LAN-first & offline-ready**: Every frontend vendor asset (`diff-match-patch`, `marked`, `DOMPurify 3.5.1`, `hotkeys-js`) is self-hosted under `public/vendor/` (mobile swipe gestures use passive native touch events). Offline edits are queued per pad in `localStorage` and flushed in order on reconnect.
 - **Built-in document conversion**: Convert uploaded PDF, DOCX, XLSX, PPTX, HTML, CSV, JSON, XML, YAML, and image metadata into Markdown inside isolated Worker threads — no Python runtime or external API required.
 
 ---
@@ -40,7 +40,7 @@ Most self-hosted note apps are either heavyweight stacks (requiring PostgreSQL, 
 - **Isolated Worker Conversion** — Converts **PDF, DOCX, XLSX, PPTX, HTML, CSV, TXT, LOG, JSON, XML, YAML** and **JPG / PNG / GIF** (dimensions + EXIF/tEXt metadata). Conversion behavior tracks [microsoft/markitdown](https://github.com/microsoft/markitdown) (synced through `v0.1.10`), with lazy-loaded format parsers, zero-copy `ArrayBuffer` worker transfers, and two-layer ZIP bomb verification.
 
 ### Security, Recoverability & Self-Hosting Ops
-- **3-Tier ACL & Write-Access Gate** — Public, private (owner + invite links), and admin tiers. Set `WRITE_ACCESS_MODE=gated` for public deployments so visitors stay read-only until redeeming a passphrase (7-day sliding grant) or receiving a permanent admin grant (enforced across all **15 HTTP write routes** + WebSocket `patch` frames).
+- **3-Tier ACL & Write-Access Gate** — Public, private (owner + invite links), and admin tiers. Set `WRITE_ACCESS_MODE=gated` for public deployments so visitors stay read-only until redeeming a passphrase (7-day sliding grant) or receiving a permanent admin grant (enforced across all **14 HTTP write routes** + WebSocket `patch` frames; revoking your own invitations stays allowed).
 - **Per-Pad Passwords** — Unlock tokens travel strictly in `X-Pad-Token` headers or the initial WebSocket `auth` frame (never in query strings), with automatic secret redaction in Pino logs.
 - **Revision History & 30-Day Trash** — Throttled full-body snapshots (keeping the initial v0 anchor forever) with read-only preview and `baseVersion`-checked rollback. Deleting a pad soft-deletes it for 30 days, preserving content, version numbers, attachment references, and password protection for byte-identical restoration.
 - **Boot Integrity Checks & Verified Backups** — `PRAGMA quick_check` runs at startup (falling into degraded read-only mode on corruption). Ships `deploy.sh` (health-gated rollback), `backup.sh` (integrity-checked SQLite snapshot + attachment verification), `restore.sh` (atomic helper-container swap + WAL cleanup), and `backup-drill.sh` (exercised in CI on every push).
@@ -99,7 +99,7 @@ See **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** for resource tuning, hardening 
 ```
 
 - **Durability & Indexing**: Pad text writes commit synchronously to SQLite (`synchronous=NORMAL` + WAL). Derived indexes (`pad_search` FTS5 trigram table and `pad_file_refs`) flush per pad on a debounce window (`1200ms` default) and reconcile at boot/shutdown.
-- **Tech Stack**: Node.js 20.16+ · TypeScript · Express 5 · `better-sqlite3` · `ws` · `diff-match-patch` · Busboy · Helmet · Zod v4 · Vanilla HTML/CSS/ES Modules.
+- **Tech Stack**: Node.js 22.3+ · TypeScript · Express 5 · `better-sqlite3` · `ws` · `diff-match-patch` · Busboy · Helmet · Zero-dep Schema Validators · Vanilla HTML/CSS/ES Modules.
 
 ### Access Control Matrix
 
@@ -109,7 +109,7 @@ See **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** for resource tuning, hardening 
 | Upload / Delete files | Any authenticated user | Owner + invited users | All |
 | Rename / Lock / Rollback / Trash | Creator / Admin only | Owner | All |
 
-> **Write-Access Gate (`WRITE_ACCESS_MODE=gated`)**: Visitors remain read-only until they redeem a passphrase (`POST /api/write-access/redeem`) or receive an admin grant, enforced on all **15 HTTP write endpoints** and every WebSocket `patch`.
+> **Write-Access Gate (`WRITE_ACCESS_MODE=gated`)**: Visitors remain read-only until they redeem a passphrase (`POST /api/write-access/redeem`) or receive an admin grant, enforced on all **14 HTTP write endpoints** and every WebSocket `patch` (`DELETE /api/invitations/:token` stays exempt).
 
 ---
 
@@ -137,7 +137,7 @@ See [.env.example](.env.example) for the complete reference.
 | `PUBLIC_ORIGIN` | `http://localhost:PORT` | Origin check anchor for CSRF protection (`https://...` in prod) |
 | `ADMIN_TOKEN` | Unset | Global admin bearer token (`X-Admin-Token`) |
 | `DATA_DIR` | `./data` | SQLite database and uploaded files directory |
-| `WRITE_ACCESS_MODE` | `open` | Set to `gated` to require a write grant for mutations |
+| `WRITE_ACCESS_MODE` | `open` (runtime) / `gated` (`.env.example`) | Set to `gated` to require a write grant for mutations |
 | `WRITE_PASSPHRASES` | Unset | Comma-separated passphrases `<phrase>[:<days>]` |
 | `TRUST_PROXY_HOPS` | `0` | Trusted reverse-proxy hops (`1` behind Caddy/Nginx for HTTP & WS limits) |
 | `FILE_TTL_HOURS` | `72` | Retention for unreferenced uploaded files (hours) |
@@ -167,9 +167,9 @@ See [.env.example](.env.example) for the complete reference.
 
 ```bash
 npm run typecheck         # TypeScript check
-npm run lint              # ESLint (incl. safeClose enforcement)
+npm run lint              # ESLint (src/, public JS, worker, scripts + safeClose check)
 npm run format:check      # Prettier check
-npm test                  # 162 integration tests (node:test, real server subprocesses)
+npm test                  # 81 integration tests (node:test, real server subprocesses)
 npm run build && npm run test:e2e   # 28 Playwright E2E tests (desktop + mobile breakpoints)
 npm run bench             # Same-machine performance benchmark (--quick for fast sampling)
 ```

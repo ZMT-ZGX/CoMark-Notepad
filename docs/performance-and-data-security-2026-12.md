@@ -1,6 +1,6 @@
 # 性能与数据安全专项（2026-12）
 
-> **前置阅读**：[competitive-analysis.md](competitive-analysis.md)（选型对比）· [competitive-analysis-code-level.md](competitive-analysis-code-level.md)（源码级对标）· [oss-gap-analysis.md](oss-gap-analysis.md)（成熟度对标）· [revision-history-and-trash.md](revision-history-and-trash.md)（与本轮一同进入 v1.4.0 的修订历史 / 回收站实现）
+> **前置阅读**：[competitive-analysis.md](competitive-analysis.md)（选型对比与 §8 源码级对标）· [revision-history-and-trash.md](revision-history-and-trash.md)（与本轮一同进入 v1.4.0 的修订历史 / 回收站实现）
 >
 > **本文是什么**：第四轮对标 —— 这次只盯两件事：**性能**与**数据安全**。前三轮把「功能缺什么」补齐了，这一轮回答「哪里真的慢、哪里真的会丢数据或被绕过」，每条结论都落到**实测数字**或**源码行号**。
 >
@@ -59,7 +59,7 @@
 
 **信号 2：新入局者清一色选 Rust，但都很小。** 关键词搜索（`collaborative markdown editor self-hosted` 等 5 组，按星数排序）返回的 2026 年新项目里，排名靠前的无一超过 52★：`refmdio/refmd`（Rust，18★）、`ortic/WikiCraft`（Rust，9★）、`muesli-dot-md/muesli`（Rust，3★，CRDT + AI Agent 原生）、`mr-karan/paraph`（Rust）。再叠加两个已知的迁移案例 —— Rustpad（Rust，4.1k★）与 SilverBullet（服务端迁 Rust，见第一轮分析）——「小内核用 Rust 重写」确实是这个细分方向的趋势。这是 §5 评估「要不要换语言」的直接输入。
 
-**信号 3：CRDT + Yjs 已是协作内核的默认答案。** 新项目几乎全部基于 Yjs/Hocuspocus；老项目里 HedgeDoc 2.x 已完成 OT → Yjs 的重写。但这个结论对 CoMark **不构成行动项**：第一轮代码级对标已经论证过（`competitive-analysis-code-level.md` §4.7），局域网 / 小团队场景下 CRDT 的优势用不上，代价是全栈更换。
+**信号 3：CRDT + Yjs 已是协作内核的默认答案。** 新项目几乎全部基于 Yjs/Hocuspocus；老项目里 HedgeDoc 2.x 已完成 OT → Yjs 的重写。但这个结论对 CoMark **不构成行动项**：第一轮代码级对标已经论证过（[competitive-analysis.md §8.2](competitive-analysis.md#82-明确不采纳项)），局域网 / 小团队场景下 CRDT 的优势用不上，代价是全栈更换。
 
 ---
 
