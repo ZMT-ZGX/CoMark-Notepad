@@ -18,21 +18,26 @@ collab-notepad/
 │   ├── db/                       # sqlite.ts (FTS5 + triggers, boot integrity check) · pads · files · revisions · padFileRefs · revokedTokens · users · invitations · writeGrants
 │   ├── store/                    # DataStore facade
 │   ├── validators/               # Zero-dependency schema validators
-│   ├── utils/                    # crypto · auth · errors · file · logger · padTitle · clientIp
+│   ├── utils/                    # crypto · auth · errors · file · logger · padTitle · clientIp · otRebase
 │   └── ws/                       # connections · broadcast · index · handlers · validate · close
-├── public/                       # Frontend (vanilla JS, zero framework)
+├── public/                       # Frontend (vanilla JS, zero framework, minimal PWA)
 │   ├── index.html
+│   ├── manifest.json             # Web App Manifest
+│   ├── icon.svg                  # Vector app icon
+│   ├── sw.js                     # Network-First App Shell Service Worker (never caches /api/*)
 │   ├── js/                       # ES Modules
-│   │   ├── core.js               # Shared state singleton (state shape + setters)
-│   │   ├── text-sync.js          # Patch send, offline queue, image paste
+│   │   ├── core.js               # Shared state singleton + unlocked-only offline snapshots
+│   │   ├── text-sync.js          # Patch send, OT rebase delta merge, jittered NACK retry, offline queue
 │   │   ├── ws.js                 # WebSocket client
 │   │   ├── server.js             # HTTP API client
-│   │   ├── pads.js               # Pad tabs (context menu: rename / history / move-to-trash)
+│   │   ├── pads.js               # Pad tabs (pinning, folder/tags modal, context menu)
+│   │   ├── organizer.js          # Organizer drawer (folder grouping, tag chips, backlinks)
+│   │   ├── editor-ux.js          # Markdown toolbar, smart keybindings, [[ autocomplete, split preview
 │   │   ├── history.js            # Revision-history + trash UI
 │   │   ├── router.js             # Hash router: #/pad/<id> deep links + back/forward
 │   │   ├── files.js              # File list · drag/paste/click upload
-│   │   ├── search.js             # FTS5 search UI
-│   │   ├── preview.js            # Markdown preview + TOC
+│   │   ├── search.js             # FTS5 + tag:/folder: search UI
+│   │   ├── preview.js            # Markdown preview + TOC + [[wiki link]] hydration
 │   │   ├── shortcuts.js          # Keyboard shortcuts
 │   │   ├── invitation.js         # Invite/redeem
 │   │   ├── modals.js             # Modal handlers
@@ -40,27 +45,29 @@ collab-notepad/
 │   │   ├── theme.js              # Theme toggle
 │   │   ├── qr.js                 # QR code
 │   │   ├── gestures.js           # Mobile gestures
-│   │   ├── presence.js           # Online-members chips (relay-only)
+│   │   ├── presence.js           # Online-members chips + 1-based cursor line badges
 │   │   └── write-access.js       # Write-gate UI: banner, chip, passphrase modal, members panel
 │   ├── vendor/                   # Browser globals (CommonJS → window.*)
 │   │   └── diff_match_patch.js   # Patch-based sync library
 │   └── style.css
 ├── convert-worker.js             # Worker thread: file → Markdown
 ├── bench/                        # run.js — performance benchmark (`npm run bench`; NOT a test, not in CI)
-├── tests/                        # 81 integration tests (node --test against compiled dist/server.js)
+├── tests/                        # 86 integration tests (node --test against compiled dist/server.js)
 │   ├── helpers.js                # Shared harness: spawnServer / stopServer / stopServerKeepData / installOriginFetch (prefers fresh dist/server.js, NOT a test file)
 │   ├── identity.test.js          # Auth & access control (12)
-│   ├── smoke.test.js             # Core API, WebSocket, R8 search regressions (16)
+│   ├── smoke.test.js             # Core API, WebSocket, org meta/PWA & R8 search regressions (18)
 │   ├── revision.test.js          # Revision history: throttle, prune, preview, rollback (6)
 │   ├── trash.test.js             # Trash: soft-delete zero-leak, restore integrity, TTL sweep (9)
 │   ├── convert.test.js           # Worker conversion (11)
 │   ├── write-access.test.js      # Write gate open/gated (5)
 │   ├── security.test.js          # WS frames, proxy-aware WS limits, orphans, zip bombs, quotas, convert authz (13)
-│   ├── concurrency.test.js       # baseVersion mandatory, WS origin (3)
+│   ├── concurrency.test.js       # baseVersion mandatory, WS origin, disjoint OT rebase, presence line (6)
 │   ├── integrity.test.js         # Verified backups (incl. in-container staging) + boot-time DB integrity (6)
-│   └── e2e/                      # Playwright E2E (28)
+│   └── e2e/                      # Playwright E2E (30)
 ├── scripts/                      # Ops: deploy.sh (build+health+rollback) · backup.sh (verified snapshot) · restore.sh · backup-drill.sh · sqlite-backup.js
-├── docs/                         # DEPLOYMENT.md (self-hosting runbook + gated write access) · batch-2026-12-titles-images-drill.md · revision-history-and-trash.md · performance-and-data-security-2026-12.md · competitive-analysis.md
+├── docs/                         # DEPLOYMENT.md · screenshots/ · batch-2026-12-titles-images-drill.md · revision-history-and-trash.md · performance-and-data-security-2026-12.md · competitive-analysis.md
+├── SECURITY.md                   # Security policy & reporting SLA
+├── CONTRIBUTING.md               # Contributor workflow & verification checklist
 ├── Dockerfile                    # Multi-stage (node:22-alpine digest-pinned, non-root)
 ├── docker-compose.yml            # Compose + Caddy; service-level mem_limit/cpus
 ├── Caddyfile                     # Reverse proxy + automatic HTTPS
@@ -87,8 +94,8 @@ docker compose up -d
 
 ```bash
 npm run typecheck                 # tsc --noEmit
-npm test                          # npm run build && node --test (81 tests)
-npm run lint                      # ESLint (src/, public/app.js, public/js/, convert-worker.js, scripts/)
+npm test                          # npm run build && node --test (86 tests)
+npm run lint                      # ESLint (src/, public/app.js, public/js/, public/sw.js, convert-worker.js, scripts/)
 npm run format                    # Prettier
 npm run test:e2e                  # Playwright (requires build first)
 npm run bench                     # Performance benchmark — same-machine before/after only; NOT a gate
@@ -180,6 +187,7 @@ See `.env.example`. Key vars:
 - `SESSION_SECRET` — required in production (HMAC signing key)
 - `PUBLIC_ORIGIN` — CSRF origin check (falls back to localhost/LAN)
 - `ADMIN_TOKEN` — global pad management
+- `MAX_PADS` — max active (non-trashed) pads allowed on server (default 50, hard ceiling 500; trash limit = `2 * MAX_PADS`)
 - `DATA_DIR` — data directory path (default: `./data`)
 - `PORT` — server port (default: 8000)
 - `WRITE_ACCESS_MODE` — `open` (default) / `gated`; gated = read-only without a grant
@@ -209,7 +217,7 @@ See `.env.example`. Key vars:
 A change is complete when:
 1. All code changes are saved to files
 2. `npm run typecheck` passes (0 errors)
-3. `npm test` passes with exit code 0 (81/81)
+3. `npm test` passes with exit code 0 (86/86) and `npm run test:e2e` passes (30/30)
 4. `npm run lint` passes with no new warnings
 5. If security-related: verify CSRF, auth, CSP, and unlock-token header-only behavior
 6. If frontend: verify in browser at relevant breakpoints (desktop + mobile)

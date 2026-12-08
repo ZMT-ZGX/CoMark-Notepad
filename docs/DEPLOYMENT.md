@@ -298,6 +298,7 @@ docker compose logs comark-notepad | grep -i 'heap\|oom'
 | `ADMIN_TOKEN` | 无 | 管理员令牌（与成员口令均使用常量时间比对） |
 
 - **设计要点**：`POST /api/pads/:id/unlock` 归为只读解锁，允许访客查看已知口令的加密 Pad；WebSocket 握手不传 `X-Admin-Token`，管理员编辑时在成员面板为自己授予 Trusted 权限即可；公网轻量服务器（约 5 人团队 + 100MB 附件）参考 2C4G 与 5–10Mbps 上行带宽，国内服务器配合自定义域名需提前完成 ICP 备案（或使用免备案海外地域节点）。
+- **容量与 PWA 说明**：`MAX_PADS` 支持按实例调大（默认 `50`，硬上限 `500`，回收站上限随之扩大为 `2 × MAX_PADS`，调大前请预留充足磁盘与快照空间）；公网通过 Caddy 自动签发 HTTPS 后可直接安装桌面/移动端 PWA，且 Service Worker（`/sw.js`）严格跳过 `/api/*` 与加锁手记，不会在离线缓存中留存受保护内容。
 
 ---
 

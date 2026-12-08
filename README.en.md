@@ -18,22 +18,39 @@ Open a browser and start writing immediately — no account sign-up, no cloud de
 Most self-hosted note apps are either heavyweight stacks (requiring PostgreSQL, Redis, and complex rich-text CRDT servers) or barebones scratchpads without file sharing, access control, or revision recovery. **CoMark sits cleanly in the middle:**
 
 - **Single process + SQLite**: Runs on Node.js 22.3+ and `better-sqlite3` (WAL + FTS5). Start developing with `npm run dev`, or deploy to production with Docker Compose + Caddy automatic HTTPS.
-- **LAN-first & offline-ready**: Every frontend vendor asset (`diff-match-patch`, `marked`, `DOMPurify 3.5.1`, `hotkeys-js`) is self-hosted under `public/vendor/` (mobile swipe gestures use passive native touch events). Offline edits are queued per pad in `localStorage` and flushed in order on reconnect.
+- **LAN-first, offline-ready & minimal PWA**: Every frontend vendor asset (`diff-match-patch`, `marked`, `DOMPurify 3.5.1`, `hotkeys-js`) is self-hosted under `public/vendor/`. A zero-dependency App Shell Service Worker and unlocked-only body snapshots keep unlocked notes readable and editable offline (strictly bypassing `/api/*` and never caching locked pads), while queued edits flush in order on reconnect.
 - **Built-in document conversion**: Convert uploaded PDF, DOCX, XLSX, PPTX, HTML, CSV, JSON, XML, YAML, and image metadata into Markdown inside isolated Worker threads — no Python runtime or external API required.
+
+---
+
+## Screenshots
+
+| Desktop Split Preview & Toolbar | Organizer Drawer, Tags & Backlinks |
+| :---: | :---: |
+| ![Desktop Split Preview](docs/screenshots/desktop-split.png) | ![Organizer Drawer & Backlinks](docs/screenshots/desktop-organizer.png) |
+
+<details>
+<summary>Mobile Responsive Editor (390px breakpoint)</summary>
+
+<p align="center">
+  <img src="docs/screenshots/mobile-editor.png" alt="Mobile Editor UI" width="360" />
+</p>
+
+</details>
 
 ---
 
 ## Key Features
 
-### Real-time Collaboration & Multi-Pad Tabs
-- **Explicit & Derived Pad Titles** — Create, switch, and rename pads via context menu, long-press, or double-click. Unnamed pads derive a title from their first meaningful line; locked pads hide their titles and file lists until unlocked.
-- **Diff-based Sync Engine** — Uses `diff-match-patch` over WebSockets with mandatory `baseVersion` conflict detection. Broadcasts carry only diffs (never full bodies), preserving cursor position via `mapCaret()` and deferring writes safely during IME composition.
-- **Presence & Offline Queues** — Real-time per-pad online count and member chips; offline edits queue per pad (`localStorage` for public/private pads, memory-only for locked pads).
-- **Hash Routing** — Deep links (`#/pad/<id>`, `#/trash`) with browser back/forward navigation.
+### Real-time Collaboration, Disjoint OT Sync & Organization
+- **Multi-Pad Tabs, Pinning & Organizer Drawer** — Create, switch, pin (★ priority ordering), group into folders, and attach up to 8 tags per pad (configurable `MAX_PADS`, default 50, cap 500). Use the slide-over Organizer Drawer (`Ctrl/⌘ + Shift + O`) for folder grouping, tag filter chips, and bidirectional `[[wiki links]]` backlinks. Locked pads strictly hide title, folder, tags, pinning, and files until unlocked.
+- **Disjoint-Span OT Rebase & Cursor Line Presence** — WebSocket `patch` frames enforce mandatory `baseVersion` and automatically rebase non-overlapping stale edits on the server (`rebased: true`), while keeping hard conflict `patch-nack` (with 30–120ms jitter retry before HTTP fallback) on overlapping edits. Collaborator presence chips display live `L<line>` badges that jump directly to the collaborator's cursor line on click.
+- **Markdown Toolbar, Smart Keybindings & Live Split Preview** — Compact formatting toolbar preserving native Undo/Redo (`execCommand`), smart `Tab`/`Shift+Tab` indent, auto-continuing lists/tasklists/quotes on `Enter`, selection wrapping, `Alt+↑/↓` line moves, `[[` wiki-link autocomplete, and a desktop (`>= 900px`) toggleable Split Preview (`Ctrl/⌘ + Shift + V`) with proportional scroll sync.
+- **Hash Routing & Offline App Shell** — Deep links (`#/pad/<id>`, `#/trash`) plus zero-dep Web App Manifest & Network-First Service Worker.
 
 ### Full-Text Search & Markdown Preview
-- **Dual-Path SQLite FTS5 Search** — Queries with 3+ characters use trigram `MATCH`; 1–2 character CJK/short tokens fall back to `LIKE`; numeric queries jump straight to matching pad IDs. Permission and unlock checks run in SQL **before** the 20-result cap, with title matches boosted via `bm25` weights and XSS-safe private-use snippet delimiters.
-- **Live Snapshot Preview & Image Attachments** — Preview any pad (`Ctrl/⌘ + Shift + P`) or `.md` attachment rendered through `marked` + `DOMPurify` with an auto-generated TOC. Pasted screenshots upload as pad attachments (falling back to inline `data:` URLs for small images when offline) and load in preview via `fetch` with `X-Pad-Token` headers converted to auto-revoked `blob:` URLs.
+- **Dual-Path SQLite FTS5 Search** — Queries with 3+ characters use trigram `MATCH`; 1–2 character CJK/short tokens fall back to `LIKE`; numeric queries jump straight to matching pad IDs; supports `tag:` and `folder:` prefix filters. Permission and unlock checks run in SQL **before** the 20-result cap, with XSS-safe private-use snippet delimiters.
+- **Live Snapshot Preview, Wiki Links & Image Attachments** — Preview any pad (`Ctrl/⌘ + Shift + P`) or `.md` attachment rendered through `marked` + `DOMPurify` with an auto-generated TOC and clickable `[[wiki links]]`. Pasted screenshots upload as pad attachments (falling back to inline `data:` URLs for small images when offline) and load via `fetch` with `X-Pad-Token` headers converted to auto-revoked `blob:` URLs.
 
 ### File Sharing & Document-to-Markdown Conversion
 - **Streaming Uploads & Reference Protection** — Drag-and-drop, paste, or pick files up to **100 MB** via Busboy with UTF-8/Chinese filename support and instance/per-user storage quotas. Attachments referenced in pad bodies are protected from TTL cleanup via `pad_file_refs`.
@@ -98,8 +115,8 @@ See **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** for resource tuning, hardening 
                   │                                                 mapCaret() ───▼
 ```
 
-- **Durability & Indexing**: Pad text writes commit synchronously to SQLite (`synchronous=NORMAL` + WAL). Derived indexes (`pad_search` FTS5 trigram table and `pad_file_refs`) flush per pad on a debounce window (`1200ms` default) and reconcile at boot/shutdown.
-- **Tech Stack**: Node.js 22.3+ · TypeScript · Express 5 · `better-sqlite3` · `ws` · `diff-match-patch` · Busboy · Helmet · Zero-dep Schema Validators · Vanilla HTML/CSS/ES Modules.
+- **Durability, OT Merge & Indexing**: Pad text and organization metadata (`folder`, `tags`, `pinned`) commit synchronously to SQLite (`synchronous=NORMAL` + WAL). Stale WebSocket patches with strictly disjoint spans automatically rebase on the server (`rebaseDisjoint`), while overlapping edits keep NACK conflict protection with 30–120ms jittered retries; presence relays `L<line>` cursor lines. Derived indexes (`pad_search` and `pad_file_refs`) flush per pad on a debounce window (`1200ms` default) and reconcile at boot/shutdown.
+- **Tech Stack**: Node.js 22.3+ · TypeScript · Express 5 · `better-sqlite3` · `ws` · `diff-match-patch` · Busboy · Helmet · Zero-dep Schema Validators · Vanilla HTML/CSS/ES Modules + Minimal PWA.
 
 ### Access Control Matrix
 
@@ -107,7 +124,7 @@ See **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** for resource tuning, hardening 
 |---|---|---|---|
 | Read / Edit | Any authenticated user | Owner + invited users | All |
 | Upload / Delete files | Any authenticated user | Owner + invited users | All |
-| Rename / Lock / Rollback / Trash | Creator / Admin only | Owner | All |
+| Rename / Organize / Lock / Rollback / Trash | Creator / Admin only | Owner | All |
 
 > **Write-Access Gate (`WRITE_ACCESS_MODE=gated`)**: Visitors remain read-only until they redeem a passphrase (`POST /api/write-access/redeem`) or receive an admin grant, enforced on all **14 HTTP write endpoints** and every WebSocket `patch` (`DELETE /api/invitations/:token` stays exempt).
 
@@ -118,11 +135,15 @@ See **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** for resource tuning, hardening 
 | Shortcut | Action | Shortcut | Action |
 |---|---|---|---|
 | `Ctrl/⌘ + N` | New pad | `Ctrl/⌘ + F` | Filter files (outside editor) |
-| `Ctrl/⌘ + S` | Force immediate sync | `Ctrl/⌘ + Shift + F` | Full-text pad search (FTS5) |
+| `Ctrl/⌘ + S` | Force immediate sync | `Ctrl/⌘ + Shift + F` | Full-text search (`FTS5` + `tag:`/`folder:`) |
 | `Ctrl/⌘ + E` | Export pad as Markdown | `Ctrl/⌘ + Shift + P` | Preview pad as Markdown |
-| `Ctrl/⌘ + I` | Invite / redeem modal | `Ctrl/⌘ + 1-9` | Switch to pad N |
-| `Ctrl/⌘ + L` | Set / change pad password | `Ctrl/⌘ + ,` | Cycle theme (auto/dark/light) |
-| `Ctrl/⌘ + U` | Upload file | `Ctrl/⌘ + K` / `Esc` | Shortcuts help / Close modals |
+| `Ctrl/⌘ + Shift + O` | Toggle Organizer drawer | `Ctrl/⌘ + Shift + V` | Toggle desktop Split Preview |
+| `Ctrl/⌘ + B` | Bold toggle (in editor) | `Ctrl/⌘ + /` | Toggle task checkbox / list prefix |
+| `Ctrl/⌘ + Shift + D` | Duplicate line(s) | `Alt + ↑ / ↓` | Move line(s) up / down |
+| `Tab / Shift + Tab` | Indent / outdent | `Ctrl/⌘ + 1-9` | Switch to pad N |
+| `Ctrl/⌘ + I` | Invite / redeem modal | `Ctrl/⌘ + L` | Set / change pad password |
+| `Ctrl/⌘ + U` | Upload file | `Ctrl/⌘ + ,` | Cycle theme (auto/dark/light) |
+| `Ctrl/⌘ + K` | Shortcuts help | `Esc` | Dismiss autocomplete / drawer / modal |
 
 ---
 
@@ -136,6 +157,7 @@ See [.env.example](.env.example) for the complete reference.
 | `SESSION_SECRET` | Auto-generated in dev | HMAC-SHA256 signing key (**required in production**) |
 | `PUBLIC_ORIGIN` | `http://localhost:PORT` | Origin check anchor for CSRF protection (`https://...` in prod) |
 | `ADMIN_TOKEN` | Unset | Global admin bearer token (`X-Admin-Token`) |
+| `MAX_PADS` | `50` | Max active (non-trashed) pads allowed on server (hard cap `500`; trash limit = `2 × MAX_PADS`) |
 | `DATA_DIR` | `./data` | SQLite database and uploaded files directory |
 | `WRITE_ACCESS_MODE` | `open` (runtime) / `gated` (`.env.example`) | Set to `gated` to require a write grant for mutations |
 | `WRITE_PASSPHRASES` | Unset | Comma-separated passphrases `<phrase>[:<days>]` |
@@ -169,8 +191,8 @@ See [.env.example](.env.example) for the complete reference.
 npm run typecheck         # TypeScript check
 npm run lint              # ESLint (src/, public JS, worker, scripts + safeClose check)
 npm run format:check      # Prettier check
-npm test                  # 81 integration tests (node:test, real server subprocesses)
-npm run build && npm run test:e2e   # 28 Playwright E2E tests (desktop + mobile breakpoints)
+npm test                  # 86 integration tests (node:test, real server subprocesses)
+npm run build && npm run test:e2e   # 30 Playwright E2E tests (desktop + mobile breakpoints)
 npm run bench             # Same-machine performance benchmark (--quick for fast sampling)
 ```
 
@@ -178,6 +200,8 @@ npm run bench             # Same-machine performance benchmark (--quick for fast
 
 ## Documentation
 
+- [SECURITY.md](SECURITY.md) — Security policy, private vulnerability reporting & defense-in-depth boundaries
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Local development workflow, zero-new-runtime-dependency policy & PR checklist
 - [CHANGELOG.md](CHANGELOG.md) — Release history, MarkItDown sync verdicts, and benchmark measurements
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — Self-hosted deployment, backup/restore, memory tuning, and troubleshooting
 - [docs/batch-2026-12-titles-images-drill.md](docs/batch-2026-12-titles-images-drill.md) — Pad titles, attachment images, and container restore drill

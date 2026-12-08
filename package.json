@@ -1,6 +1,6 @@
 {
   "name": "comark-notepad",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "description": "LAN real-time collaborative notepad with file sharing",
   "main": "dist/server.js",
   "license": "MIT",
@@ -23,8 +23,8 @@
     "test:e2e": "playwright test",
     "test:e2e:ui": "playwright test --ui",
     "test:e2e:headed": "playwright test --headed",
-    "lint": "eslint src/ public/app.js public/js/ convert-worker.js scripts/",
-    "lint:fix": "eslint src/ public/app.js public/js/ convert-worker.js scripts/ --fix",
+    "lint": "eslint src/ public/app.js public/js/ public/sw.js convert-worker.js scripts/",
+    "lint:fix": "eslint src/ public/app.js public/js/ public/sw.js convert-worker.js scripts/ --fix",
     "format": "prettier --write 'src/**/*.ts'",
     "format:check": "prettier --check 'src/**/*.ts'",
     "typecheck": "tsc --noEmit",
@@ -35,7 +35,7 @@
       "eslint --fix",
       "prettier --write"
     ],
-    "{public/app.js,public/js/**/*.js,convert-worker.js,scripts/*.js}": [
+    "{public/app.js,public/js/**/*.js,public/sw.js,convert-worker.js,scripts/*.js}": [
       "eslint --fix"
     ]
   },

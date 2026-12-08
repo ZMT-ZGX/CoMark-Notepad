@@ -2,6 +2,33 @@
 
 All notable changes to this project are documented in this file. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.9.0] - 2026-12-08
+
+> 为了什么：在不引入任何新运行时依赖的前提下，补齐重度用户的 Markdown 写作手感、高并发下无重叠冲突的自动融合能力、面向多手记的知识组织体验以及零依赖极简 PWA，同时完善开源项目信任文档与真实界面展示。MINOR 版本：向下兼容既有协议与数据库（自动补列迁移，默认 `MAX_PADS=50`），无破坏性变更。门禁：集成测试 **86/86**、Playwright E2E **30/30**、`npm audit` **0** 漏洞。
+
+### 编辑器手感、双链补全与桌面分栏预览
+
+- **Markdown 格式工具栏与原生撤销栈**（[index.html](public/index.html)、[editor-ux.js](public/js/editor-ux.js)、[write-access.js](public/js/write-access.js)）：顶置紧凑工具栏提供标题循环、粗体、斜体、删除线、行内代码、代码块、列表、任务清单、引用、链接与表格插入；通过 `document.execCommand('insertText')` 优先替换以保留原生 `Ctrl/⌘+Z` 撤销栈，并在只读门控下自动禁用格式按钮。
+- **智能键位与双链补全**：支持 `Tab`/`Shift+Tab` 缩进反缩进、回车自动延续无序/有序/任务清单与引用块（空前缀回车退出列表）、选中文字包裹（`* _ ~ \` [ ( "`）、`Alt+↑/↓` 移动行、`Ctrl/⌘+B` 粗体、`Ctrl/⌘+Shift+D` 复制行、`Ctrl/⌘+/` 切换任务勾选与 `[[` 双链自动补全（完整放行 IME 中文输入）。
+- **桌面端分栏实时预览**：`>= 900px` 宽屏支持切换分栏预览（`Ctrl/⌘+Shift+V`，状态持久化至 `localStorage`），防抖 120ms 复用 [preview.js](public/js/preview.js) 的 DOMPurify 净化管线与 `[[wiki link]]` 跳转渲染，支持双向比例滚动同步。
+
+### 高并发 OT 合并与协同光标行号
+
+- **服务端不相交区间 OT Rebase**（[otRebase.ts](src/utils/otRebase.ts)、[padService.ts](src/services/padService.ts)）：维护每份手记近 16 个版本正文快照，当收到 `baseVersion` 落后但修改区间与服务端严格分离（至少相隔 1 个未改动字符）的 `patch` 时，自动重排生成合并正文并在 `patch-ack` 返回 `{ rebased: true, text }`；重叠或相邻边界写仍严格走 `patch-nack` 保护。
+- **前端重合与 NACK 抖动重试**（[ws.js](public/js/ws.js)、[text-sync.js](public/js/text-sync.js)、[core.js](public/js/core.js)）：收到 `rebased` 回执后将 ACK 期间滞后本地 delta 安全合并至服务端权威文本；遇 `patch-nack` 时采用 30–120ms 随机抖动退避重试（最多 3 次）后再回退 HTTP。
+- **实时行号徽标与跳转**（[validate.ts](src/ws/validate.ts)、[handlers.ts](src/ws/handlers.ts)、[presence.js](public/js/presence.js)）：校验（`1..100000`）并广播 1-based `line` 光标行号，头部协作者芯片显示 `L<line>` 徽标并支持点击滚动跳转到对方所在行。
+
+### 信息组织能力与可配置容量
+
+- **数据库与 API 扩展**（[sqlite.ts](src/db/sqlite.ts)、[pads.ts](src/db/pads.ts)、[padTitle.ts](src/utils/padTitle.ts)、[validators/](src/validators/)、[routes/pads.ts](src/routes/pads.ts)、[padService.ts](src/services/padService.ts)）：为 `pads` 增加 `folder`（<=40 字符）、`tags`（去 `#`、大小写去重、最多 8 个）与 `pinned`（置顶）；`PATCH /api/pads/:id` 升级为统一元信息接口；加锁手记未解锁前在 `/api/state`、`/api/search`、`/api/trash` 与公开 WS 事件中严格隐藏全部组织字段。
+- **组织抽屉、双向链接与筛选搜索**（[organizer.js](public/js/organizer.js)、[pads.js](public/js/pads.js)、[search.js](public/js/search.js)、[style.css](public/style.css)）：顶栏标签页按置顶优先排序并用 `.pinned::before` 角标展示；滑出式组织抽屉（`Ctrl/⌘+Shift+O`）提供置顶/文件夹分组、标签芯片过滤与 `[[...]]` 反向链接跳转；全文搜索新增 `tag:` 与 `folder:` 前缀筛选；支持环境变量 `MAX_PADS`（[config.ts](src/config.ts)、[.env.example](.env.example)，默认 `50`，硬上限 `500`）。
+
+### 极简零依赖 PWA 与开源信任基线
+
+- **App Shell PWA 与安全离线快照**（[icon.svg](public/icon.svg)、[manifest.json](public/manifest.json)、[sw.js](public/sw.js)、[app.ts](src/app.ts)、[app.js](public/app.js)）：提供独立 Web App Manifest 与 Network-First + Cache Fallback Service Worker（严格跳过 `/api/*` 与 `/sw.js`，`/sw.js` 下发 `no-cache`，CSP 补充 `manifestSrc`/`workerSrc` `'self'`）；[core.js](public/js/core.js) 仅对未加锁手记保存有上限（20 份 LRU）的本地离线正文快照，手记一旦设密或删除立即擦除离线缓存。
+- **开源信任三件套与真实截图**：新增 [SECURITY.md](SECURITY.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)；补充桌面分栏、组织抽屉、移动端 3 张 2x Playwright 实机截图（`docs/screenshots/`）并更新中英文 `README`、`AGENTS.md` 与 `docs/DEPLOYMENT.md`。
+- **测试扩展**：新增 3 项并发 OT/行号集成测试、2 项组织/零泄漏/PWA 冒烟测试与 2 项编辑器手感及组织工作流 E2E 测试（共 **86** 项集成测试 + **30** 项 E2E 测试）。
+
 ## [1.8.0] - 2026-12-08
 
 > 为了什么：围绕自托管公网部署安全性、低开销高并发性能与零冗余架构做一次系统性收口与全栈安全漏洞清零。MINOR 版本：包含安全默认策略与依赖基线升级（DOMPurify 3.5.1、Node >=22.3.0、`.env.example` 默认 `gated`、撤回邀请豁免写门控、`X-Admin-Token` 纯内存化、界面开放邀请/成员/昵称入口），门禁：集成测试 **81/81**（10 套件聚合去冗）、Playwright E2E **28/28**、`npm audit` **0** 漏洞。
