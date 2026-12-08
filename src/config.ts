@@ -220,7 +220,8 @@ function productionConfigWarnings(): string[] {
       );
     }
     if (origin) {
-      const isLoopback = ['localhost', '127.0.0.1', '::1'].includes(origin.hostname);
+      const normalizedHost = origin.hostname.replace(/^\[|\]$/g, '');
+      const isLoopback = ['localhost', '127.0.0.1', '::1'].includes(normalizedHost);
       if (origin.protocol === 'http:' && !isLoopback) {
         warnings.push(
           `PUBLIC_ORIGIN is plain http (${rawOrigin}) but production session cookies are sent with the Secure flag. Browsers will drop the cookie and login will appear to do nothing. Terminate TLS at the reverse proxy and set PUBLIC_ORIGIN to the https URL.`
@@ -238,6 +239,10 @@ function productionConfigWarnings(): string[] {
   if (!ADMIN_TOKEN) {
     warnings.push(
       'ADMIN_TOKEN is not set. Administrative pad management is disabled; set it if you need break-glass admin access.'
+    );
+  } else if (ADMIN_TOKEN.length < 32) {
+    warnings.push(
+      'ADMIN_TOKEN is shorter than 32 characters. Generate a stronger token with `openssl rand -hex 32`.'
     );
   }
 

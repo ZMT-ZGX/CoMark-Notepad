@@ -1,7 +1,9 @@
 'use strict';
 
 const os = require('os');
+const path = require('path');
 const fsp = require('fs').promises;
+const { BadRequestError } = require('./errors');
 
 function getLanIP() {
   const interfaces = os.networkInterfaces();
@@ -71,11 +73,53 @@ async function safeUnlink(filepath: string): Promise<void> {
   }
 }
 
+/**
+ * Resolve a stored filename strictly within `filesDir` (prevents path traversal).
+ */
+function resolveSafeFilePath(filesDir: string, filename: string): string {
+  if (
+    !filename ||
+    typeof filename !== 'string' ||
+    path.basename(filename) !== filename ||
+    filename === '.' ||
+    filename === '..'
+  ) {
+    throw BadRequestError('Invalid filename');
+  }
+  const base = path.resolve(filesDir);
+  const resolved = path.resolve(base, filename);
+  if (!resolved.startsWith(base + path.sep)) {
+    throw BadRequestError('Invalid file path');
+  }
+  return resolved;
+}
+
+/**
+ * Build a length-bounded on-disk filename (`<= 180` ASCII chars + id prefix) so
+ * long original names or `.part` suffixes never trigger ENAMETOOLONG.
+ */
+function safeDiskName(id: string, originalName: string, extOverride?: string): string {
+  const ext =
+    extOverride ??
+    path
+      .extname(originalName)
+      .replace(/[^a-zA-Z0-9._-]/g, '')
+      .slice(0, 20);
+  const rawBase = extOverride
+    ? path.basename(originalName, path.extname(originalName))
+    : path.basename(originalName, path.extname(originalName));
+  const cleanBase = rawBase.replace(/[^a-zA-Z0-9._-]/g, '_') || 'file';
+  const maxBaseLen = Math.max(16, 180 - id.length - 1 - ext.length);
+  const boundedBase = cleanBase.slice(0, maxBaseLen) || 'file';
+  return `${id}_${boundedBase}${ext}`;
+}
+
 module.exports = {
   getLanIP,
   formatBytes,
   downloadBasename,
-  encodeRFC5987,
   contentDisposition,
   safeUnlink,
+  resolveSafeFilePath,
+  safeDiskName,
 };

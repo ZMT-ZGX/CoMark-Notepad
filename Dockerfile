@@ -1,5 +1,5 @@
 # ---- Stage 1: Build TypeScript ----
-FROM node:20-alpine AS builder
+FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS builder
 
 WORKDIR /app
 
@@ -16,7 +16,7 @@ RUN npx tsc
 RUN npm prune --omit=dev
 
 # ---- Stage 2: Production image ----
-FROM node:20-alpine AS runner
+FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS runner
 
 LABEL maintainer="Collab Notepad"
 LABEL description="LAN real-time collaborative notepad with file sharing"
@@ -48,7 +48,7 @@ EXPOSE 8000
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget -qO- http://localhost:8000/api/health || exit 1
+  CMD sh -c 'wget -qO /dev/null "http://127.0.0.1:${PORT:-8000}/api/health"' || exit 1
 
 # Default environment
 ENV NODE_ENV=production \

@@ -16,7 +16,7 @@ const {
 const { generateId } = require('../utils/crypto');
 const {
   canAccessFile: authCanAccessFile,
-  canManagePad,
+  canModifyFile,
   resolveFileOwner,
 } = require('../utils/auth');
 const {
@@ -26,14 +26,11 @@ const {
   CONVERT_WORKER_HEAP_MB,
   CONVERTIBLE_EXTS,
   CONVERT_FEATURES,
-  MAX_STORAGE_BYTES,
-  MAX_STORAGE_BYTES_PER_USER,
 } = require('../config');
 const logger = require('../utils/logger');
-const { safeUnlink } = require('../utils/file');
+const { safeUnlink, resolveSafeFilePath, safeDiskName } = require('../utils/file');
+const { hasValidUnlockToken } = require('../middlewares/security');
 const storageQuota = require('./storageQuota');
-
-const MAX_CONCURRENT_CONVERTS = CONVERT_MAX_CONCURRENT;
 
 class ConvertService {
   store: DataStore;
@@ -65,21 +62,30 @@ class ConvertService {
     return this.store.findFileById(fileId) || null;
   }
 
-  async convert(userId: string | null, isAdminUser: boolean, fileId: string) {
-    if (this.activeConverts >= MAX_CONCURRENT_CONVERTS) {
+  async convert(
+    userId: string | null,
+    isAdminUser: boolean,
+    fileId: string,
+    unlockTokens: string[] = [],
+    padService?: any
+  ) {
+    if (this.activeConverts >= CONVERT_MAX_CONCURRENT) {
       throw ServiceUnavailableError('Too many conversions in progress, try again shortly');
     }
     this.activeConverts++;
-    let mdDiskPath = null;
+    let mdDiskPath: string | null = null;
     let lockAcquired = false;
 
     try {
       const file = this.store.findFileById(fileId);
       if (!file) throw NotFoundError('File not found');
 
-      // Use shared auth helper for file access check
+      // Use shared auth helper for file access check (admins manage private pads too)
       const hasGrant = this._hasAccessGrant.bind(this);
-      if (!authCanAccessFile(userId, file, this.store.findPadById.bind(this.store), hasGrant)) {
+      if (
+        !isAdminUser &&
+        !authCanAccessFile(userId, file, this.store.findPadById.bind(this.store), hasGrant)
+      ) {
         throw ForbiddenError('Access denied');
       }
 
@@ -90,22 +96,13 @@ class ConvertService {
       const pad = this.store.findPadById(file.padId);
       if (!pad) throw NotFoundError('Pad not found on disk');
 
-      // Conversion REPLACES the source (removeFile + unlink below), so it is a
-      // destructive write, not a read. The read-level canAccessFile check above
-      // is not enough: without this gate a write-grant holder could destroy
-      // another owner's attachment while bypassing deleteFile's manage rules.
-      // Same relaxation shape as deleteFile: pad managers (owner/admin) always;
-      // the upload's own owner; authenticated destruction of an unowned
-      // legacy/public-pad upload. Anonymous → 403.
-      if (!canManagePad(userId, isAdminUser, pad)) {
-        if (file.ownerUserId) {
-          if (userId !== file.ownerUserId) throw ForbiddenError('Access denied');
-        } else if (!userId) {
-          throw ForbiddenError('Access denied');
-        }
+      // Conversion REPLACES the source (removeFile + unlink below), so it enforces
+      // the same destructive permission gate as deleteFile.
+      if (!canModifyFile(userId, isAdminUser, file, pad)) {
+        throw ForbiddenError('Access denied');
       }
 
-      const filepath = path.join(this.store.FILES_DIR, file.filename);
+      const filepath = resolveSafeFilePath(this.store.FILES_DIR, file.filename);
       let stat;
       try {
         stat = await fs.promises.stat(filepath);
@@ -149,10 +146,8 @@ class ConvertService {
       if (!latestPad) throw NotFoundError('Pad not found');
 
       const mdId = generateId();
-      const rawBase = path.basename(latestFile.originalName, path.extname(latestFile.originalName));
-      const safeBaseName = rawBase.replace(/[^a-zA-Z0-9._-]/g, '_') || 'file';
-      const safeMdName = `${safeBaseName}.md`;
-      const mdDiskName = `${mdId}_${safeMdName}`;
+      const mdDiskName = safeDiskName(mdId, latestFile.originalName, '.md');
+      const safeMdName = mdDiskName.slice(mdId.length + 1);
       mdDiskPath = path.join(this.store.FILES_DIR, mdDiskName);
 
       // The converted markdown is a NEW row (≤50MB output cap) — instance and
@@ -162,56 +157,66 @@ class ConvertService {
       // source.
       const mdSize = Buffer.byteLength(markdown, 'utf8');
       const quotaOwner = resolveFileOwner(userId, latestPad);
-      const releaseQuota = storageQuota.reserve(mdSize, quotaOwner);
+      const releaseQuota = storageQuota.reserveChecked(this.store, mdSize, quotaOwner);
       try {
-        if (storageQuota.used(this.store.sumFileBytes()) > MAX_STORAGE_BYTES) {
-          throw new AppError('Storage quota exceeded', 413, 'STORAGE_QUOTA');
-        }
-        if (
-          quotaOwner &&
-          storageQuota.usedBy(this.store.sumFileBytes(quotaOwner), quotaOwner) >
-            MAX_STORAGE_BYTES_PER_USER
-        ) {
-          throw new AppError('Storage quota exceeded for this account', 413, 'STORAGE_QUOTA');
-        }
-
-        await fs.promises.writeFile(mdDiskPath, markdown, 'utf8');
-
-        const mdFile = {
-          id: mdId,
-          filename: mdDiskName,
-          originalName: safeMdName,
-          size: mdSize,
-          mimeType: 'text/markdown',
-          createdAt: Date.now(),
-          ownerUserId: latestPad.ownerUserId || userId || null,
-          padId: latestFile.padId,
-        };
-
         try {
+          await fs.promises.writeFile(mdDiskPath, markdown, 'utf8');
+
+          // Re-verify state & lock synchronously after writing output to disk
+          const confirmedFile = this.store.findFileById(fileId);
+          if (!confirmedFile) throw NotFoundError('File not found');
+          const confirmedPad = this.store.findPadById(confirmedFile.padId);
+          if (!confirmedPad) throw NotFoundError('Pad not found');
+          if (!canModifyFile(userId, isAdminUser, confirmedFile, confirmedPad)) {
+            throw ForbiddenError('Access denied');
+          }
+          if (
+            confirmedPad.password &&
+            padService &&
+            !hasValidUnlockToken(padService, unlockTokens, confirmedPad.id)
+          ) {
+            throw ForbiddenError('Pad locked');
+          }
+
+          const mdFile = {
+            id: mdId,
+            filename: mdDiskName,
+            originalName: safeMdName,
+            size: mdSize,
+            mimeType: 'text/markdown',
+            createdAt: Date.now(),
+            ownerUserId: quotaOwner,
+            padId: confirmedFile.padId,
+          };
+
           this.store.createFile(mdFile);
+          // The row accounts for its own bytes from here on, and releasing
+          // before any await keeps the accounting exact.
+          releaseQuota();
+          this.store.removeFile(fileId);
+          await safeUnlink(filepath);
+
+          this.broadcast.toPad(file.padId, {
+            type: 'file-deleted',
+            padId: file.padId,
+            fileId: file.id,
+          });
+          this.broadcast.toPad(
+            mdFile.padId,
+            {
+              type: 'file-added',
+              padId: mdFile.padId,
+              file: mdFile,
+            },
+            null,
+            mdFile.ownerUserId ? (ws) => Boolean(ws.userId) : undefined
+          );
+
+          return mdFile;
         } catch (err) {
           await safeUnlink(mdDiskPath);
           throw err;
         }
-        // The row accounts for its own bytes from here on, and releasing
-        // before any await keeps the accounting exact.
-        releaseQuota();
-        this.store.removeFile(fileId);
-        await safeUnlink(filepath);
-
-        this.broadcast.toPad(file.padId, {
-          type: 'file-deleted',
-          padId: file.padId,
-          fileId: file.id,
-        });
-        this.broadcast.toPad(mdFile.padId, {
-          type: 'file-added',
-          padId: mdFile.padId,
-          file: mdFile,
-        });
-
-        return mdFile;
       } finally {
         // Idempotent: a no-op once the conversion committed above.
         releaseQuota();
@@ -254,7 +259,10 @@ class ConvertService {
         if (timer) clearTimeout(timer);
         timer = null;
         try {
-          await worker.terminate();
+          await Promise.race([
+            worker.terminate(),
+            new Promise((r) => setTimeout(r, 2000).unref?.()),
+          ]);
         } catch (err) {
           logger.warn({ err, why }, 'Failed to terminate convert worker');
         }
@@ -263,8 +271,7 @@ class ConvertService {
       timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        void stopWorker('timeout');
-        reject(new Error('CONVERT_TIMEOUT'));
+        stopWorker('timeout').finally(() => reject(new Error('CONVERT_TIMEOUT')));
       }, CONVERT_TIMEOUT_MS);
 
       worker.on('message', (msg: any) => {

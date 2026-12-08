@@ -16,12 +16,32 @@ import type { WsClientMessage, WsPresenceMessage, WsPatchMessage } from './valid
 const broadcast = require('./broadcast');
 const { safeClose } = require('./close');
 const logger = require('../utils/logger');
+const session = require('../auth/session');
 
 const { WS_PATCH_WINDOW_MS, MAX_WS_PATCHES_PER_WINDOW } = require('../config');
 
-// Aliases for readability inside the patch handler.
-const PATCH_WINDOW_MS = WS_PATCH_WINDOW_MS;
-const MAX_PATCHES_PER_WINDOW = MAX_WS_PATCHES_PER_WINDOW;
+// Cross-connection patch rate limit keyed by user or client IP so closing
+// and reconnecting every few seconds cannot bypass MAX_WS_PATCHES_PER_WINDOW.
+const actorPatchBuckets = new Map<string, { windowStart: number; count: number }>();
+const MAX_ACTOR_BUCKETS = 10000;
+
+function checkActorPatchLimit(ws: CoMarkWebSocket, now: number): boolean {
+  const key = ws.userId ? `u:${ws.userId}` : `ip:${ws.clientIp || ws.ipAddress || 'unknown'}`;
+  let bucket = actorPatchBuckets.get(key);
+  if (!bucket || now - bucket.windowStart > WS_PATCH_WINDOW_MS) {
+    bucket = { windowStart: now, count: 1 };
+    actorPatchBuckets.delete(key);
+    while (actorPatchBuckets.size >= MAX_ACTOR_BUCKETS) {
+      const oldest = actorPatchBuckets.keys().next().value;
+      if (!oldest) break;
+      actorPatchBuckets.delete(oldest);
+    }
+    actorPatchBuckets.set(key, bucket);
+    return true;
+  }
+  bucket.count += 1;
+  return bucket.count <= MAX_WS_PATCHES_PER_WINDOW;
+}
 
 // ── Presence ───────────────────────────────────────────────────────
 
@@ -60,11 +80,15 @@ function handlePatch(ws: CoMarkWebSocket, msg: WsPatchMessage, deps: PatchDeps):
   // than write to whatever pad the socket happens to hold.
   if (msg.padId !== ws.padId) return;
   if (!padService || typeof padService.applyPatch !== 'function') return;
+  if (ws.sessionToken && !session.verify(ws.sessionToken)) {
+    safeClose(ws, 4401, 'Session expired');
+    return;
+  }
 
   // Write gate — re-checked on EVERY patch, never snapshotted from
   // connect time. A grant can expire or be revoked while this socket
   // is open, and this is the primary editing path.
-  if (writeAccessService) {
+  if (writeAccessService && writeAccessService.gated) {
     const writeStatus = writeAccessService.status(ws.userId || null, false);
     if (!writeStatus.allowed) {
       try {
@@ -78,15 +102,14 @@ function handlePatch(ws: CoMarkWebSocket, msg: WsPatchMessage, deps: PatchDeps):
     writeAccessService.renewFromStatus(ws.userId || null, writeStatus);
   }
 
-  // Per-connection patch rate limit (DoS hardening — HTTP writes go
-  // through express-rate-limit, but WS messages bypass Express).
+  // Per-connection + per-actor patch rate limit (DoS hardening)
   const now = Date.now();
-  if (now - ws.patchWindowStart > PATCH_WINDOW_MS) {
+  if (now - ws.patchWindowStart > WS_PATCH_WINDOW_MS) {
     ws.patchWindowStart = now;
     ws.patchCount = 0;
   }
   ws.patchCount += 1;
-  if (ws.patchCount > MAX_PATCHES_PER_WINDOW) {
+  if (ws.patchCount > MAX_WS_PATCHES_PER_WINDOW || !checkActorPatchLimit(ws, now)) {
     logger.warn('WS patch rate limit exceeded, closing connection', {
       padId: ws.padId,
       clientId: ws.clientId,
@@ -96,8 +119,9 @@ function handlePatch(ws: CoMarkWebSocket, msg: WsPatchMessage, deps: PatchDeps):
     return;
   }
 
-  padService
-    .applyPatch(
+  let result: any;
+  try {
+    result = padService.applyPatch(
       ws.userId,
       ws.padId,
       msg.data,
@@ -105,48 +129,54 @@ function handlePatch(ws: CoMarkWebSocket, msg: WsPatchMessage, deps: PatchDeps):
       msg.operationId ?? null,
       msg.baseVersion ?? null,
       ws.unlockToken || null
-    )
-    .then((result: any) => {
-      if (!result) return;
-      try {
-        if (result.notFound || result.denied) return;
-        if (result.locked) {
-          safeClose(ws, 4403, 'Pad locked');
-          return;
-        }
-        if (result.ok) {
-          ws.send(
-            JSON.stringify({
-              type: 'patch-ack',
-              textVersion: result.pad.textVersion,
-              seq: msg.seq,
-            })
-          );
-        } else {
-          // Distinguish a client that omitted `baseVersion` from a pad that
-          // moved on underneath it. Both resync identically, so this is purely
-          // about observability — but they are different failures: one is a
-          // contract violation that will repeat forever, the other is ordinary
-          // contention. Collapsing them makes neither visible.
-          ws.send(
-            JSON.stringify({
-              type: 'patch-nack',
-              padId: ws.padId,
-              reason: result.missingBaseVersion ? 'missing_base_version' : 'version_conflict',
-              text: result.pad.text,
-              textVersion: result.pad.textVersion,
-            })
-          );
-        }
-      } catch (err) {
-        logger.warn({ err, padId: ws.padId }, 'Failed to send patch ack/nack');
-      }
-    })
-    .catch((err: any) => {
-      // AGENTS.md: patch failures must be visible. Rejecting here is
-      // unobservable otherwise — the client would just sit on a stale shadow.
-      logger.warn({ err, padId: ws.padId, clientId: ws.clientId }, 'applyPatch failed');
-    });
+    );
+  } catch (err: any) {
+    // AGENTS.md: patch failures must be visible. Rejecting here is
+    // unobservable otherwise — the client would just sit on a stale shadow.
+    logger.warn({ err, padId: ws.padId, clientId: ws.clientId }, 'applyPatch failed');
+    return;
+  }
+  if (!result) return;
+  try {
+    if (result.denied) {
+      safeClose(ws, 4401, 'Access denied');
+      return;
+    }
+    if (result.notFound) {
+      safeClose(ws, 4404, 'Pad not found');
+      return;
+    }
+    if (result.locked) {
+      safeClose(ws, 4403, 'Pad locked');
+      return;
+    }
+    if (result.ok) {
+      ws.send(
+        JSON.stringify({
+          type: 'patch-ack',
+          textVersion: result.pad.textVersion,
+          seq: msg.seq,
+        })
+      );
+    } else {
+      const reason = result.missingBaseVersion
+        ? 'missing_base_version'
+        : result.tooLarge
+          ? 'text_too_long'
+          : 'version_conflict';
+      ws.send(
+        JSON.stringify({
+          type: 'patch-nack',
+          padId: ws.padId,
+          reason,
+          text: result.pad.text,
+          textVersion: result.pad.textVersion,
+        })
+      );
+    }
+  } catch (err) {
+    logger.warn({ err, padId: ws.padId }, 'Failed to send patch ack/nack');
+  }
 }
 
 // ── Dispatch ───────────────────────────────────────────────────────
@@ -165,4 +195,4 @@ function handleMessage(ws: CoMarkWebSocket, msg: WsClientMessage, deps: PatchDep
   // Future message types: add an `else if` here and a handler above.
 }
 
-module.exports = { handleMessage, handlePresence, handlePatch };
+module.exports = { handleMessage };

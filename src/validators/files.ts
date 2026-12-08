@@ -1,17 +1,14 @@
 'use strict';
 
-import { z } from 'zod';
+import { s } from './schema';
 
-const ClearFilesSchema = z.object({
-  padId: z.number().int().positive(),
-  _wsId: z.string().optional(),
+const ClearFilesSchema = s.object({
+  padId: s.number().int().positive(),
+  _wsId: s.string().max(128).optional(),
 });
 
-const DeleteFileSchema = z.object({
-  _wsId: z.string().optional(),
+const DeleteFileSchema = s.object({
+  _wsId: s.string().max(128).optional(),
 });
-
-export type ClearFilesInput = z.infer<typeof ClearFilesSchema>;
-export type DeleteFileInput = z.infer<typeof DeleteFileSchema>;
 
 export { ClearFilesSchema, DeleteFileSchema };

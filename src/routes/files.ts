@@ -1,8 +1,12 @@
 'use strict';
 
 const express = require('express');
-const rateLimit = require('express-rate-limit');
-const { checkOrigin, requirePadUnlock, extractPadTokens } = require('../middlewares/security');
+const {
+  checkOrigin,
+  createRateLimiter,
+  requirePadUnlock,
+  extractPadTokens,
+} = require('../middlewares/security');
 const { isAdmin } = require('../middlewares/auth');
 const { contentDisposition } = require('../utils/file');
 const { UnauthorizedError } = require('../utils/errors');
@@ -10,13 +14,19 @@ const { validate } = require('../middlewares/validate');
 const { ClearFilesSchema, DeleteFileSchema } = require('../validators/files');
 const { requireWriteAccess } = require('../middlewares/writeAccess');
 
-const clearFilesLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 5,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many clear-all attempts.' },
-});
+const clearFilesLimiter = createRateLimiter(15 * 60 * 1000, 5, 'Too many clear-all attempts.');
+
+const ALLOWED_DOWNLOAD_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'image/avif',
+  'text/plain',
+  'text/markdown',
+  'text/csv',
+  'application/pdf',
+]);
 
 function createRouter(fileService: any, padService: any, writeAccessService: any) {
   const router = express.Router();
@@ -40,19 +50,21 @@ function createRouter(fileService: any, padService: any, writeAccessService: any
 
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Security-Policy', 'sandbox');
+      res.setHeader('Cache-Control', 'private, no-store');
       res.setHeader('Content-Disposition', contentDisposition('attachment', file.originalName));
-      const rawMime = file.mimeType || 'application/octet-stream';
-      const safeMime = /(javascript|ecmascript|html|svg|xml)/i.test(rawMime)
-        ? 'application/octet-stream'
-        : rawMime;
-      res.type(safeMime);
-      res.sendFile(filepath, { dotfiles: 'allow' }, (err: any) => {
-        if (err && err.code === 'ENOENT') {
-          if (!res.headersSent) res.status(404).json({ error: 'File not found on disk' });
-          return;
-        }
+      const baseMime = (file.mimeType || '').split(';')[0].trim().toLowerCase();
+      const safeMime = ALLOWED_DOWNLOAD_MIMES.has(baseMime) ? baseMime : 'application/octet-stream';
+      res.setHeader('Content-Type', safeMime);
+      res.sendFile(filepath, { dotfiles: 'allow', cacheControl: false }, (err: any) => {
         if (err && !res.headersSent) {
-          res.status(500).json({ error: 'Download failed' });
+          res.removeHeader('Content-Disposition');
+          res.removeHeader('Content-Security-Policy');
+          res.removeHeader('Content-Type');
+          if (err.code === 'ENOENT') {
+            res.status(404).json({ error: 'File not found on disk' });
+          } else {
+            res.status(500).json({ error: 'Download failed' });
+          }
         }
       });
     } catch (e) {
@@ -60,24 +72,22 @@ function createRouter(fileService: any, padService: any, writeAccessService: any
     }
   });
 
+  const requireDeleteAuth = (req: any, _res: any, next: any) => {
+    if (!req.userId && !isAdmin(req)) return next(UnauthorizedError('Authentication required'));
+    next();
+  };
+
   // Delete single file
   router.delete(
     '/:id',
     checkOrigin,
     writeGate,
+    requireDeleteAuth,
     filePadUnlock,
     validate(DeleteFileSchema),
     async (req: any, res: any, next: any) => {
       try {
         const excludeWsId = req.body._wsId;
-
-        // Anonymous deletion of any file: prompt login (401) rather than
-        // letting it fall through to a confusing "Access denied" (403).
-        const file = fileService.getFileById(req.params.id);
-        if (file && !req.userId && !isAdmin(req)) {
-          throw UnauthorizedError('Authentication required');
-        }
-
         const result = await fileService.deleteFile(
           req.userId,
           isAdmin(req),
@@ -98,8 +108,8 @@ function createRouter(fileService: any, padService: any, writeAccessService: any
     clearFilesLimiter,
     checkOrigin,
     writeGate,
-    clearPadUnlock,
     validate(ClearFilesSchema),
+    clearPadUnlock,
     async (req: any, res: any, next: any) => {
       try {
         const { padId: targetPadId, _wsId: excludeWsId } = req.body;

@@ -12,6 +12,8 @@
 
 const openStack = []; // topmost = last
 let escBound = false;
+let zCounter = 500;
+let savedScrollY = 0;
 
 function resolve(idOrEl) {
   if (typeof idOrEl === 'string') return document.getElementById(idOrEl);
@@ -21,7 +23,7 @@ function resolve(idOrEl) {
 function focusables(modal) {
   return Array.from(
     modal.querySelectorAll(
-      'button:not([disabled]):not([hidden]), input:not([disabled]):not([hidden]), [tabindex]:not([tabindex="-1"])'
+      'a[href], button:not([disabled]):not([hidden]), input:not([disabled]):not([hidden]), textarea:not([disabled]):not([hidden]), select:not([disabled]):not([hidden]), [contenteditable="true"], [tabindex]:not([tabindex="-1"])'
     )
   ).filter((el) => el.offsetParent !== null || el === document.activeElement);
 }
@@ -65,17 +67,25 @@ export function openModal(idOrEl) {
   bindEsc();
   if (openStack.includes(modal)) return;
   modal._triggerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  if (openStack.length === 0) {
+    savedScrollY = window.scrollY;
+    document.body.style.top = `-${savedScrollY}px`;
+    document.body.classList.add('modal-open');
+  }
   modal.hidden = false;
   modal.setAttribute('role', 'dialog');
   modal.setAttribute('aria-modal', 'true');
-  // Stacked confirmations (e.g. trash purge on top of the trash modal) need
-  // the newest overlay to paint above the older one: all overlays share one
-  // z-index in CSS, and among equals DOM order decides — a modal defined
-  // EARLIER in index.html would sit UNDER the feature modal that opened it.
-  // Depth-based inline z-index makes stack order the only ordering.
-  modal.style.zIndex = String(500 + openStack.length);
+  modal.style.zIndex = String(zCounter++);
   openStack.push(modal);
-  document.body.classList.add('modal-open');
+  if (!modal.contains(document.activeElement)) {
+    const first = focusables(modal)[0];
+    if (first) {
+      try { first.focus(); } catch {}
+    } else {
+      if (!modal.hasAttribute('tabindex')) modal.setAttribute('tabindex', '-1');
+      try { modal.focus(); } catch {}
+    }
+  }
 }
 
 export function closeModal(idOrEl) {
@@ -85,12 +95,24 @@ export function closeModal(idOrEl) {
   modal.style.zIndex = '';
   const at = openStack.indexOf(modal);
   if (at !== -1) openStack.splice(at, 1);
-  if (openStack.length === 0) document.body.classList.remove('modal-open');
-  // Return focus to whatever opened the modal so keyboard users don't get lost.
   const trigger = modal._triggerEl;
   modal._triggerEl = null;
-  if (openStack.length === 0 && trigger && trigger.isConnected) {
+  if (openStack.length === 0) {
+    zCounter = 500;
+    document.body.classList.remove('modal-open');
+    document.body.style.top = '';
+    window.scrollTo(0, savedScrollY);
+    if (trigger && trigger.isConnected) {
+      try { trigger.focus(); } catch {}
+    }
+    return;
+  }
+  const top = openStack[openStack.length - 1];
+  if (trigger && trigger.isConnected && top.contains(trigger)) {
     try { trigger.focus(); } catch {}
+  } else {
+    const first = focusables(top)[0];
+    if (first) try { first.focus(); } catch {}
   }
 }
 
@@ -98,11 +120,6 @@ export function closeAllModals() {
   while (openStack.length > 0) {
     closeModal(openStack[openStack.length - 1]);
   }
-}
-
-export function isModalOpen(id) {
-  const modal = resolve(id);
-  return !!modal && !modal.hidden;
 }
 
 export function hasOpenModal() {

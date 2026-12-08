@@ -55,10 +55,6 @@ function del(token: string): void {
   } catch {}
 }
 
-function getAll() {
-  return revokedTokens;
-}
-
 function size() {
   return revokedTokens.size;
 }
@@ -98,31 +94,8 @@ function restoreFromSQLite() {
     for (const row of rows) {
       revokedTokens.set(row.token, row.expires_at);
     }
-  } catch {}
-}
-
-/**
- * Legacy compat: restore from store data (kept for backward compat).
- * With SQLite, use restoreFromSQLite() instead.
- */
-function restoreFromStoreData(storeData: any): void {
-  // Try SQLite first
-  try {
-    const sqlite = require('./sqlite');
-    const db = sqlite.getDb();
-    if (db) {
-      restoreFromSQLite();
-      return;
-    }
-  } catch {}
-  // Fallback to JSON data if SQLite not available
-  const raw = (storeData && storeData.revokedTokens) || {};
-  const nowSec = Date.now() / 1000;
-  for (const token of Object.keys(raw)) {
-    const expiresAt = raw[token];
-    if (typeof expiresAt === 'number' && expiresAt > nowSec) {
-      revokedTokens.set(token, expiresAt);
-    }
+  } catch (err) {
+    logger.error({ err }, 'Failed to restore revoked session tokens from SQLite');
   }
 }
 
@@ -131,9 +104,7 @@ module.exports = {
   has,
   get,
   del,
-  getAll,
   size,
   cleanupExpired,
-  restoreFromStoreData,
   restoreFromSQLite,
 };

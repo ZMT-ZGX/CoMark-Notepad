@@ -11,20 +11,13 @@
 
 import type { CoMarkWebSocket } from '../types';
 const express = require('express');
-const rateLimit = require('express-rate-limit');
-const { checkOrigin } = require('../middlewares/security');
+const { checkOrigin, createRateLimiter } = require('../middlewares/security');
 const { requireWriteAccess } = require('../middlewares/writeAccess');
-const { safeClose } = require('../ws/close');
-const { BadRequestError } = require('../utils/errors');
+const { closePadClients } = require('../ws/close');
+const { parsePositiveIntId } = require('../middlewares/validate');
 const { isAdmin } = require('../middlewares/auth');
 
-const writeLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 60,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many write requests.' },
-});
+const writeLimiter = createRateLimiter(60 * 1000, 60, 'Too many write requests.');
 
 function createTrashRouter(
   padService: any,
@@ -51,8 +44,7 @@ function createTrashRouter(
     writeGate,
     async (req: any, res: any, next: any) => {
       try {
-        const padId = Number(req.params.id);
-        if (!Number.isInteger(padId) || padId <= 0) throw BadRequestError('Invalid pad ID');
+        const padId = parsePositiveIntId(req.params.id);
         const result = await padService.restoreTrashPad(req.userId, isAdmin(req), padId);
         res.json(result);
       } catch (e) {
@@ -65,15 +57,9 @@ function createTrashRouter(
   // (e.g. a client that never processed the earlier 4404) are closed first.
   router.delete('/:id', checkOrigin, writeGate, async (req: any, res: any, next: any) => {
     try {
-      const padId = Number(req.params.id);
-      if (!Number.isInteger(padId) || padId <= 0) throw BadRequestError('Invalid pad ID');
+      const padId = parsePositiveIntId(req.params.id);
       const result = await padService.purgeTrashPad(req.userId, isAdmin(req), padId);
-      const clients = getPadClients(padId);
-      if (clients) {
-        for (const ws of Array.from(clients) as CoMarkWebSocket[]) {
-          safeClose(ws, 4404, 'Pad deleted');
-        }
-      }
+      closePadClients(getPadClients, padId, 4404, 'Pad deleted');
       res.json(result);
     } catch (e) {
       next(e);

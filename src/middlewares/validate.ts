@@ -1,5 +1,7 @@
 'use strict';
 
+const { BadRequestError } = require('../utils/errors');
+
 /**
  * Zod validation middleware factory.
  *
@@ -25,4 +27,10 @@ function validate(schema: any): (req: any, res: any, next: any) => void {
   };
 }
 
-module.exports = { validate };
+function parsePositiveIntId(raw: unknown, label = 'pad ID'): number {
+  const id = Number(raw);
+  if (!Number.isSafeInteger(id) || id <= 0) throw BadRequestError(`Invalid ${label}`);
+  return id;
+}
+
+module.exports = { validate, parsePositiveIntId };

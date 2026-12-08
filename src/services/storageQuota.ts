@@ -16,6 +16,10 @@
  * brand-new row, so an unshared counter would make it a plain quota bypass.
  */
 
+const { MAX_STORAGE_BYTES, MAX_STORAGE_BYTES_PER_USER } = require('../config');
+const { AppError } = require('../utils/errors');
+const logger = require('../utils/logger');
+
 class StorageQuota {
   private pendingBytesTotal = 0;
   private pendingBytesByUser = new Map<string, number>();
@@ -58,6 +62,45 @@ class StorageQuota {
   /** Same, narrowed to a single account. */
   usedBy(committedBytes: number, ownerUserId: string): number {
     return committedBytes + (this.pendingBytesByUser.get(ownerUserId) || 0);
+  }
+
+  /**
+   * Synchronously reserve `size` bytes and verify instance + per-account quotas.
+   * Automatically releases the reservation and throws 413 STORAGE_QUOTA if exceeded.
+   */
+  reserveChecked(
+    store: { sumFileBytes(ownerUserId?: string | null): number },
+    size: number,
+    ownerUserId: string | null
+  ): () => void {
+    const release = this.reserve(size, ownerUserId);
+    try {
+      const usedTotal = this.used(store.sumFileBytes());
+      if (usedTotal > MAX_STORAGE_BYTES) {
+        logger.warn('upload rejected: instance storage quota exceeded', {
+          used: usedTotal,
+          incomingSize: size,
+          limit: MAX_STORAGE_BYTES,
+        });
+        throw new AppError('Storage quota exceeded', 413, 'STORAGE_QUOTA');
+      }
+      if (ownerUserId) {
+        const usedByUser = this.usedBy(store.sumFileBytes(ownerUserId), ownerUserId);
+        if (usedByUser > MAX_STORAGE_BYTES_PER_USER) {
+          logger.warn('upload rejected: per-account storage quota exceeded', {
+            ownerUserId,
+            used: usedByUser,
+            incomingSize: size,
+            limit: MAX_STORAGE_BYTES_PER_USER,
+          });
+          throw new AppError('Storage quota exceeded for this account', 413, 'STORAGE_QUOTA');
+        }
+      }
+      return release;
+    } catch (err) {
+      release();
+      throw err;
+    }
   }
 }
 

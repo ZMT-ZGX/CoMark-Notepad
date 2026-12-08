@@ -2,11 +2,10 @@
 
 const express = require('express');
 const helmet = require('helmet');
-const rateLimit = require('express-rate-limit');
 const path = require('path');
 const { JSON_BODY_LIMIT, TRUST_PROXY_HOPS } = require('./config');
 const { authenticate } = require('./middlewares/auth');
-const { extractPadTokens } = require('./middlewares/security');
+const { createRateLimiter, extractPadTokens } = require('./middlewares/security');
 const errorHandler = require('./middlewares/errorHandler');
 const { mountRoutes } = require('./routes');
 const logger = require('./utils/logger');
@@ -73,29 +72,21 @@ function createApp(
     next();
   });
 
-  // Rate limiting — general API limiter
-  const generalLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: 300,
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: { error: 'Too many requests, please try again later.' },
-  });
+  // Rate limiting — general API limiter (exempt health probes so continuous
+  // Docker / proxy polling cannot lock out the instance with HTTP 429)
+  const generalLimiter = createRateLimiter(
+    15 * 60 * 1000,
+    300,
+    'Too many requests, please try again later.',
+    { skip: (req: any) => req.path === '/health' || req.path === '/health/ready' }
+  );
   app.use('/api/', generalLimiter);
 
-  // Delete limiter — guards the destructive "delete whole pad" action.
-  // Single-file deletes (DELETE /api/files/:id) are routine user operations
-  // and are instead covered by the general limiter below; the bulk "clear all
-  // files" action already has its own clearFilesLimiter (max 5).
-  const deleteLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: 10,
+  // Delete limiter — guards destructive pad soft-deletes and permanent trash purges.
+  const deleteLimiter = createRateLimiter(15 * 60 * 1000, 10, 'Too many delete requests.', {
     skip: (req: any) => req.method !== 'DELETE',
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: { error: 'Too many delete requests.' },
   });
-  app.use('/api/pads/', deleteLimiter);
+  app.use(['/api/pads/', '/api/trash/'], deleteLimiter);
 
   // Prevent iOS Safari from caching HTML (ensures fresh CSS/JS refs). Must
   // run before static: serve-static only sets Cache-Control when none exists.
@@ -111,6 +102,11 @@ function createApp(
   // through authenticate would cost every request a cookie parse + HMAC check
   // + users-table lookup for nothing. public/ already contains public/vendor,
   // so no separate /vendor mount is needed.
+  // Cache vendored browser libs across reloads; generic static files below keep defaults.
+  app.use(
+    '/vendor',
+    express.static(path.join(__dirname, '..', 'public', 'vendor'), { maxAge: '7d' })
+  );
   app.use(express.static(path.join(__dirname, '..', 'public')));
 
   // Body parser
@@ -152,6 +148,11 @@ function createApp(
 
   // Mount all API routes
   mountRoutes(app, services, getServerPort, getPadClients);
+
+  // Return JSON 404 for unmatched /api/* routes instead of Express's default HTML response
+  app.use('/api', (_req: any, res: any) => {
+    res.status(404).json({ error: 'Not found' });
+  });
 
   // Global error handler
   app.use(errorHandler);

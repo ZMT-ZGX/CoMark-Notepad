@@ -72,8 +72,8 @@ CREATE INDEX IF NOT EXISTS idx_access_grants_token
   ON access_grants(invite_token);
 CREATE INDEX IF NOT EXISTS idx_invitations_creator
   ON invitations(creator_code);
-CREATE INDEX IF NOT EXISTS idx_files_pad_id
-  ON files(pad_id);
+CREATE INDEX IF NOT EXISTS idx_files_pad_created
+  ON files(pad_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_write_grants_expires
   ON write_grants(expires_at);
 
@@ -108,6 +108,8 @@ CREATE TABLE IF NOT EXISTS pad_revisions (
 );
 CREATE INDEX IF NOT EXISTS idx_pad_revisions_pad_version
   ON pad_revisions(pad_id, text_version DESC);
+CREATE INDEX IF NOT EXISTS idx_pad_revisions_pad_id
+  ON pad_revisions(pad_id, id DESC);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS pad_search USING fts5(
   id UNINDEXED,
@@ -223,6 +225,7 @@ function open(): any {
   // tokenizer). Older databases still carry the trigger, and leaving it in
   // place would defeat the throttle entirely — drop it idempotently.
   db.exec('DROP TRIGGER IF EXISTS pad_au');
+  db.exec('DROP INDEX IF EXISTS idx_files_pad_id');
   db.exec(SCHEMA);
   // CREATE TABLE IF NOT EXISTS cannot add columns to an existing table, so
   // later additions are applied here. Idempotent — safe on every boot.
@@ -448,6 +451,7 @@ function getDb(): any {
 // per SQL text per database handle and reuse — the same pattern as the search
 // snippet statements in db/pads.ts. Call it lazily inside functions, never at
 // module top level: getDb() is null until open().
+const PREPARED_CACHE_MAX = 256;
 let prepared: { db: any; bySql: Map<string, any> } | null = null;
 
 function prepareCached(sql: string): any {
@@ -459,77 +463,14 @@ function prepareCached(sql: string): any {
   }
   let stmt = prepared.bySql.get(sql);
   if (!stmt) {
+    if (prepared.bySql.size >= PREPARED_CACHE_MAX) {
+      const oldest = prepared.bySql.keys().next().value;
+      if (oldest) prepared.bySql.delete(oldest);
+    }
     stmt = db.prepare(sql);
     prepared.bySql.set(sql, stmt);
   }
   return stmt;
-}
-
-/**
- * Load all data from SQLite into a plain object (for backward-compat getStore()).
- */
-function getStoreSnapshot() {
-  const pads = db.prepare('SELECT * FROM pads ORDER BY id').all().map(rowToPad);
-  const files = db.prepare('SELECT * FROM files ORDER BY created_at DESC').all().map(rowToFile);
-  const users = db.prepare('SELECT * FROM users').all().map(rowToUser);
-  const inviteTokens = db.prepare('SELECT * FROM invitations').all().map(rowToInvitation);
-  const accessGrants = db.prepare('SELECT * FROM access_grants').all().map(rowToGrant);
-  const revokedTokens: Record<string, number> = {};
-  for (const row of db.prepare('SELECT token, expires_at FROM revoked_tokens').all()) {
-    revokedTokens[row.token] = row.expires_at;
-  }
-  return { pads, files, users, inviteTokens, accessGrants, revokedTokens };
-}
-
-// ── Row → Object mappers ──────────────────────────────────────────
-
-function rowToPad(row: any) {
-  return {
-    id: row.id,
-    text: row.text,
-    textVersion: row.text_version,
-    password: row.password ?? null,
-    createdAt: row.created_at,
-    ownerUserId: row.owner_user_id ?? null,
-    creatorCode: row.creator_code ?? null,
-  };
-}
-
-function rowToFile(row: any) {
-  return {
-    id: row.id,
-    filename: row.filename,
-    originalName: row.original_name,
-    size: row.size,
-    mimeType: row.mime_type,
-    createdAt: row.created_at,
-    ownerUserId: row.owner_user_id ?? null,
-    padId: row.pad_id,
-  };
-}
-
-function rowToUser(row: any) {
-  return { code: row.code, createdAt: row.created_at, displayName: row.display_name ?? null };
-}
-
-function rowToInvitation(row: any) {
-  return {
-    token: row.token,
-    creatorCode: row.creator_code,
-    maxUses: row.max_uses,
-    useCount: row.use_count,
-    expiresAt: row.expires_at ?? null,
-    createdAt: row.created_at,
-  };
-}
-
-function rowToGrant(row: any) {
-  return {
-    inviteToken: row.invite_token,
-    grantorCode: row.grantor_code,
-    granteeCode: row.grantee_code,
-    grantedAt: row.granted_at,
-  };
 }
 
 module.exports = {
@@ -537,7 +478,5 @@ module.exports = {
   close,
   getDb,
   prepareCached,
-  getStoreSnapshot,
   getIntegrity,
-  rowToUser,
 };

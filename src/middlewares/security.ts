@@ -1,21 +1,39 @@
 'use strict';
 
 const net = require('net');
-// Only truthy when the operator explicitly set this env var (not the localhost default)
-const EXPLICIT_PUBLIC_ORIGIN = process.env.PUBLIC_ORIGIN || null;
+const rateLimit = require('express-rate-limit');
+// Only truthy when the operator explicitly set this env var (not the localhost default).
+// Normalize via WHATWG URL so trailing slashes / default ports / casing match
+// browser Origin headers; unparseable values fail closed with a sentinel.
+const EXPLICIT_PUBLIC_ORIGIN = (() => {
+  const raw = process.env.PUBLIC_ORIGIN;
+  if (!raw) return null;
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return '__INVALID_PUBLIC_ORIGIN__';
+  }
+})();
 
 function isPrivateIp(hostname: string): boolean {
   // Strip IPv6 address brackets (e.g. [::1], [fd00::1]) — URL().hostname
   // returns the literal bracketed form for IPv6 hosts.
   hostname = hostname.replace(/^\[/, '').replace(/\]$/, '');
-  // Strip IPv6-mapped IPv4 prefix (e.g. ::ffff:192.168.1.1)
+  // Strip dotted IPv6-mapped IPv4 prefix (e.g. ::ffff:192.168.1.1)
   hostname = hostname.replace(/^::ffff:/i, '');
-  if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1') return true;
+  // Decode WHATWG-normalized hex IPv6-mapped IPv4 (e.g. c0a8:101 -> 192.168.1.1)
+  const hexMapped = hostname.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+  if (hexMapped) {
+    const hi = parseInt(hexMapped[1], 16);
+    const lo = parseInt(hexMapped[2], 16);
+    hostname = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  if (hostname === 'localhost' || hostname === '::1') return true;
   const m = hostname.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (m) {
     const a = +m[1],
       b = +m[2];
-    return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+    return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
   }
   // IPv6 unique local (fc00::/7 = fc00::/8 + fd00::/8) and link-local (fe80::/10)
   // NOTE: fc00::/7 occupies the first 7 bits 1111 110, so the second nibble is
@@ -32,15 +50,15 @@ function isPrivateIp(hostname: string): boolean {
 }
 
 function isAllowedOrigin(origin: string | undefined | null): boolean {
-  if (!origin) return true;
-  if (origin === 'null') return false;
+  if (!origin || origin === 'null') return false;
   if (EXPLICIT_PUBLIC_ORIGIN) {
     // Explicit PUBLIC_ORIGIN: only that origin is allowed (no private-IP bypass)
     return origin === EXPLICIT_PUBLIC_ORIGIN;
   }
   try {
-    const host = new URL(origin).hostname;
-    if (isPrivateIp(host)) return true;
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (isPrivateIp(parsed.hostname)) return true;
   } catch {}
   return false;
 }
@@ -106,12 +124,31 @@ function requirePadUnlock(
     // 100KB) pad body that findById would drag out on every locked-pad write.
     const pad = padService.getPadMetaById(padId);
     if (!pad || !pad.password) return next(); // no lock — proceed
+    // Do not disclose lock status to users who cannot access this private pad;
+    // let the route handler enforce Access denied / Not found.
+    if (!padService.canAccessPad(req.userId || null, pad)) return next();
     const tokens = extractPadTokens(req);
     if (!hasValidUnlockToken(padService, tokens, pad.id)) {
       return res.status(403).json({ error: 'Pad locked', hasPassword: true });
     }
     next();
   };
+}
+
+function createRateLimiter(
+  windowMs: number,
+  max: number,
+  error: string,
+  extra: Record<string, any> = {}
+) {
+  return rateLimit({
+    windowMs,
+    max,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error },
+    ...extra,
+  });
 }
 
 module.exports = {
@@ -121,4 +158,5 @@ module.exports = {
   hasValidUnlockToken,
   isAllowedOrigin,
   isPrivateIp,
+  createRateLimiter,
 };

@@ -15,6 +15,7 @@ import { state, $ } from './core.js';
 
 const SEND_THROTTLE_MS = 500; // min gap between outgoing presence frames
 const IDLE_AFTER_MS = 5000; // no local input for this long → not "active"
+const HEARTBEAT_INTERVAL_MS = 20000; // keep presence alive while idle
 const PRUNE_AFTER_MS = 35000; // peer silent this long → dropped
 const PRUNE_INTERVAL_MS = 10000;
 const MAX_CHIPS = 8; // header space is finite; overflow collapses into +N
@@ -24,31 +25,38 @@ const peers = new Map();
 
 let myName = null;
 let nameFetched = false;
+let namePromise = null;
 let lastSentAt = 0;
 let lastSentActive = null;
 let lastLocalActivity = 0;
 let timersStarted = false;
 
 function colorFor(wsId) {
+  const id = String(wsId ?? '');
   let hash = 0;
-  for (let i = 0; i < wsId.length; i++) hash = (hash * 31 + wsId.charCodeAt(i)) | 0;
+  for (let i = 0; i < id.length; i++) hash = (hash * 31 + id.charCodeAt(i)) | 0;
   return `hsl(${Math.abs(hash) % 360}, 62%, 50%)`;
 }
 
-// Resolve the display name once. The profile API is the only source; until it
-// answers (or when it has no name) fall back to a short user code, which is
-// what the peer list in the profile modal shows too.
 async function ensureName() {
-  if (nameFetched) return;
-  nameFetched = true;
-  try {
-    const { fetchMe } = await import('./server.js');
-    const me = await fetchMe();
-    const code = (me && me.code) || state.userCode || '';
-    myName = (me && me.displayName) || (code ? code.slice(0, 6) : '') || null;
-  } catch {
-    myName = state.userCode ? state.userCode.slice(0, 6) : null;
-  }
+  if (nameFetched) return myName;
+  if (namePromise) return namePromise;
+  namePromise = (async () => {
+    try {
+      const { fetchMe } = await import('./server.js');
+      const me = await fetchMe();
+      const code = (me && me.code) || state.userCode || '';
+      const raw = (me && me.displayName) || (code ? code.slice(0, 6) : '') || '';
+      myName = raw.trim().slice(0, 40) || null;
+      nameFetched = true;
+    } catch {
+      myName = state.userCode ? String(state.userCode).slice(0, 6) : null;
+    } finally {
+      namePromise = null;
+    }
+    return myName;
+  })();
+  return namePromise;
 }
 
 function sendPresence(force = false) {
@@ -63,8 +71,11 @@ function sendPresence(force = false) {
   lastSentAt = now;
   lastSentActive = active;
   void ensureName().then(() => {
+    if (state.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
     try {
-      ws.send(JSON.stringify({ type: 'presence', name: myName, active }));
+      const payload = { type: 'presence', active };
+      if (myName) payload.name = myName;
+      ws.send(JSON.stringify(payload));
     } catch {}
   });
 }
@@ -108,6 +119,7 @@ function noteLocalActivity() {
 }
 
 export function handlePresenceMessage(msg) {
+  if (msg.wsId == null) return;
   if (msg.gone) {
     peers.delete(msg.wsId);
   } else {
@@ -135,6 +147,7 @@ export function resetPresence() {
 
 export function refreshPresenceName() {
   nameFetched = false;
+  namePromise = null;
   sendPresence(true);
 }
 
@@ -143,9 +156,11 @@ export function initPresence() {
   if (ta) ta.addEventListener('input', noteLocalActivity);
   if (!timersStarted) {
     timersStarted = true;
-    // Idle transition: flip our own "active" flag off after a quiet period.
+    // Idle transition + 20s heartbeat to avoid false stale pruning while idle.
     setInterval(() => {
-      if (Date.now() - lastLocalActivity >= IDLE_AFTER_MS) sendPresence();
+      const now = Date.now();
+      if (now - lastSentAt >= HEARTBEAT_INTERVAL_MS) sendPresence(true);
+      else if (now - lastLocalActivity >= IDLE_AFTER_MS) sendPresence();
     }, 2000);
     // Staleness prune for peers whose close frame never arrived.
     setInterval(render, PRUNE_INTERVAL_MS);

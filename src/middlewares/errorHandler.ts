@@ -3,7 +3,7 @@
 const logger = require('../utils/logger');
 const { AppError } = require('../utils/errors');
 const { formatBytes } = require('../utils/file');
-const { MAX_FILE_BYTES } = require('../config');
+const { JSON_BODY_LIMIT } = require('../config');
 
 function errorHandler(err: any, req: any, res: any, next: any): void {
   // 1. If headers already sent, pass to Express default handler
@@ -11,9 +11,11 @@ function errorHandler(err: any, req: any, res: any, next: any): void {
 
   // 2. Handle JSON body parser errors
   if (err && err.type === 'entity.too.large') {
-    return res.status(413).json({ error: `File too large (max ${formatBytes(MAX_FILE_BYTES)})` });
+    return res
+      .status(413)
+      .json({ error: `Request body too large (max ${formatBytes(JSON_BODY_LIMIT)})` });
   }
-  if (err && Number.isFinite(err.status) && err.status >= 400 && err.status < 500) {
+  if (err && Number.isInteger(err.status) && err.status >= 400 && err.status < 500) {
     // Don't echo raw err.message — it may contain parser internals
     return res.status(err.status).json({ error: 'Bad request' });
   }

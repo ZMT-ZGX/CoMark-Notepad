@@ -118,7 +118,10 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 printf '[%s] validating and staging backup...\n' "$STAMP"
-helper="$(docker run --detach --rm --network none --read-only --user 0:0 --entrypoint sleep \
+helper="$(docker run --detach --rm --network none --read-only --user 0:0 \
+  --security-opt=no-new-privileges:true --cap-drop=ALL \
+  --cap-add=CHOWN --cap-add=DAC_OVERRIDE --cap-add=FOWNER \
+  --pids-limit=64 --memory=512m --entrypoint sleep \
   --mount "type=$mount_type,\"source=${mount_source//\"/\"\"}\",target=/app/data" \
   --mount "type=bind,\"source=${BACKUP_DIR//\"/\"\"}\",target=/backup,readonly" \
   "$image" 86400)"
@@ -131,7 +134,11 @@ umask 077
 stage=$1
 incoming="$stage/incoming"
 archive="/backup/$2-files.tgz"
-owner=$(stat -c '%u:%g' /app/data)
+if [ -e /app/data/store.db ]; then
+  owner=$(stat -c '%u:%g' /app/data/store.db)
+else
+  owner=$(stat -c '%u:%g' /app/data)
+fi
 mkdir "$incoming" "$stage/previous"
 cp "/backup/$2.db" "$incoming/store.db.tmp"
 
@@ -154,6 +161,9 @@ if [ -e "$archive" ] || [ -L "$archive" ]; then
   touch "$stage/replace-files"
 else
   printf 'No uploads archive. Checking that the snapshot has no attachments.\n'
+  mkdir -m 700 "$incoming/files"
+  chown "$owner" "$incoming/files"
+  touch "$stage/replace-files"
 fi
 
 node - "$incoming" <<'JS'
@@ -191,5 +201,15 @@ swap apply
 phase=starting
 printf '[%s] starting container...\n' "$STAMP"
 docker start "$target" >/dev/null
+printf '[%s] verifying instance readiness...\n' "$STAMP"
+ready_ok=false
+for _ in $(seq 1 30); do
+  if docker exec "$target" wget -qO /dev/null 'http://127.0.0.1:8000/api/health/ready' 2>/dev/null; then
+    ready_ok=true
+    break
+  fi
+  sleep 1
+done
+[[ "$ready_ok" == true ]] || fail 'restored instance failed readiness check'
 phase=done
-printf '[%s] restore complete. Verify /api/health/ready on the instance.\n' "$STAMP"
+printf '[%s] restore complete and verified ready.\n' "$STAMP"

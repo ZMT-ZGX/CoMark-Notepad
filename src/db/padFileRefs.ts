@@ -78,11 +78,6 @@ function refresh(padId: number, text: string, lengths?: number[]): void {
   for (const fileId of referenced) insert.run(padId, fileId);
 }
 
-/** Drop one pad's rows (pad deletion is also covered by the pad_frd trigger). */
-function removeByPad(padId: number): void {
-  sqlite.getDb().prepare('DELETE FROM pad_file_refs WHERE pad_id = ?').run(padId);
-}
-
 /**
  * Rebuild the junction from every pad body. Runs at boot (bounded: pads are
  * capped at MAX_PADS) so a crash between a body write and its debounced
@@ -99,4 +94,4 @@ function rebuildAll(): void {
   rebuild(pads);
 }
 
-module.exports = { candidateFileIds, fileIdLengths, refresh, removeByPad, rebuildAll };
+module.exports = { fileIdLengths, refresh, rebuildAll };

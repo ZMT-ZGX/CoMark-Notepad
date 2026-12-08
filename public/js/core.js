@@ -14,10 +14,8 @@
 //   requestToken   : monotonic (never reset) per-pad token for HTTP-fallback
 //                    request/response matching, so a stale response from a
 //                    previous pad can never be applied to the new one.
-//   pendingRemoteState : remote text deferred while the editor is focused.
-//   pendingRemotePatches : remote diffs deferred while an IME composition is
-//                    active — patch frames carry no body, so they are parked
-//                    as diffs and replayed in arrival order at compositionend.
+//   pendingRemoteOps   : remote texts/patches deferred while focused or composing,
+//                        stored in arrival order so compositionend replays them cleanly.
 //
 // `seenOperations` grows to 10k entries per pad, so pads are kept on a small
 // LRU: the least recently used ones have their dedupe cache dropped, while
@@ -42,8 +40,7 @@ export function getPadSync(padId) {
       inflight: null,
       pendingTarget: null,
       requestToken: 0,
-      pendingRemoteState: null,
-      pendingRemotePatches: [],
+      pendingRemoteOps: [],
       seenOperations: new Set(),
     };
   }
@@ -80,11 +77,12 @@ export const state = {
   // Per-pad reliable-delivery state (see getPadSync).
   padSync: {},
   patchQueueKey(padId = this.currentPadId) {
-    return `patch-queue:${padId || 1}`;
+    return `patch-queue:${padId ?? 1}`;
   },
   isPadLocked(padId = this.currentPadId) {
     const pad = this.pads.find((p) => Number(p.id) === Number(padId));
-    return !!(pad && pad.hasPassword);
+    // Fail closed if pad metadata is absent so protected content never hits localStorage.
+    return !pad || !!pad.hasPassword;
   },
   // Queues for password-protected pads live in memory only.
   //
@@ -169,23 +167,39 @@ export function showToast(msg, type = 'info') {
 
 // --- Pad Token Management (sessionStorage) ---
 
-export function getPadToken(padId) {
-  try { return JSON.parse(sessionStorage.getItem('pad-tokens') || '{}')[padId] || null; } catch { return null; }
+function readPadTokenMap() {
+  const map = Object.create(null);
+  try {
+    const raw = JSON.parse(sessionStorage.getItem('pad-tokens') || '{}');
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [key, val] of Object.entries(raw)) {
+        if (/^\d+$/.test(key) && typeof val === 'string' && val) {
+          map[key] = val;
+        }
+      }
+    }
+  } catch {}
+  return map;
 }
 
-export function getAllPadTokens() {
-  try {
-    return Object.values(JSON.parse(sessionStorage.getItem('pad-tokens') || '{}')).filter(Boolean);
-  } catch {
-    return [];
-  }
+export function getPadToken(padId) {
+  const key = String(padId);
+  if (!/^\d+$/.test(key)) return null;
+  const tokens = readPadTokenMap();
+  return Object.prototype.hasOwnProperty.call(tokens, key) ? tokens[key] : null;
+}
+
+function getAllPadTokens() {
+  return Object.values(readPadTokenMap());
 }
 
 export function setPadToken(padId, token) {
+  const key = String(padId);
+  if (!/^\d+$/.test(key)) return;
   try {
-    const tokens = JSON.parse(sessionStorage.getItem('pad-tokens') || '{}');
-    if (token) tokens[padId] = token;
-    else delete tokens[padId];
+    const tokens = readPadTokenMap();
+    if (token) tokens[key] = token;
+    else delete tokens[key];
     sessionStorage.setItem('pad-tokens', JSON.stringify(tokens));
   } catch {}
 }
@@ -225,16 +239,31 @@ export function getFilesForPad(padId) {
   return state.allFiles.filter(f => f.padId === padId);
 }
 
+export function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
 // --- Convertible Extensions ---
 
 const CONVERTIBLE_EXTS = new Set(state.convertCapabilities.extensions);
 
 export function isConvertible(name) {
-  return CONVERTIBLE_EXTS.has((name || '').toLowerCase().split('.').pop());
+  const s = (name || '').toLowerCase();
+  const dot = s.lastIndexOf('.');
+  if (dot === -1) return false;
+  return CONVERTIBLE_EXTS.has(s.slice(dot + 1));
 }
 
 export function canConvert(file) {
-  return isConvertible(file.name) && file.size <= state.convertCapabilities.maxBytes;
+  return isConvertible(file.originalName || file.name) && file.size <= state.convertCapabilities.maxBytes;
 }
 
 export function refreshConvertibleExts() {
@@ -261,19 +290,23 @@ export function timeAgo(ts) {
   return `${Math.floor(hrs / 24)}d ago`;
 }
 
+const FILE_ICONS = Object.assign(Object.create(null), {
+  pdf: '📄', doc: '📄', docx: '📄', txt: '📄', md: '📄',
+  xls: '📊', xlsx: '📊', csv: '📊',
+  zip: '📦', rar: '📦', '7z': '📦', tar: '📦', gz: '📦',
+  mp3: '🎵', wav: '🎵', ogg: '🎵', flac: '🎵', aac: '🎵',
+  mp4: '🎬', webm: '🎬', mov: '🎬', avi: '🎬',
+  png: '🖼️', jpg: '🖼️', jpeg: '🖼️', gif: '🖼️', svg: '🖼️', webp: '🖼️',
+  js: '💻', ts: '💻', py: '💻', go: '💻', rs: '💻', java: '💻',
+  json: '💻', xml: '💻', yaml: '💻', yml: '💻',
+});
+
 export function fileIcon(name) {
-  const ext = (name || '').toLowerCase().split('.').pop();
-  const icons = {
-    pdf: '📄', doc: '📄', docx: '📄', txt: '📄', md: '📄',
-    xls: '📊', xlsx: '📊', csv: '📊',
-    zip: '📦', rar: '📦', '7z': '📦', tar: '📦', gz: '📦',
-    mp3: '🎵', wav: '🎵', ogg: '🎵', flac: '🎵', aac: '🎵',
-    mp4: '🎬', webm: '🎬', mov: '🎬', avi: '🎬',
-    png: '🖼️', jpg: '🖼️', jpeg: '🖼️', gif: '🖼️', svg: '🖼️', webp: '🖼️',
-    js: '💻', ts: '💻', py: '💻', go: '💻', rs: '💻', java: '💻',
-    json: '💻', xml: '💻', yaml: '💻', yml: '💻',
-  };
-  return icons[ext] || '📁';
+  const s = (name || '').toLowerCase();
+  const dot = s.lastIndexOf('.');
+  if (dot === -1) return '📁';
+  const ext = s.slice(dot + 1);
+  return Object.prototype.hasOwnProperty.call(FILE_ICONS, ext) ? FILE_ICONS[ext] : '📁';
 }
 
 export function safeJsonParse(text) {

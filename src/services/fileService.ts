@@ -3,17 +3,24 @@
 import type { DataStore, Broadcast, FileInfo, Pad } from '../types';
 const path = require('path');
 const fs = require('fs');
-const Busboy = require('busboy');
+let busboyModule: any = null;
 const { NotFoundError, ForbiddenError, BadRequestError } = require('../utils/errors');
 const {
   canAccessPad,
   canAccessFile: authCanAccessFile,
   canManagePad,
+  canModifyFile,
   resolveFileOwner,
 } = require('../utils/auth');
 const { generateId } = require('../utils/crypto');
-const { formatBytes, downloadBasename, safeUnlink } = require('../utils/file');
-const { MAX_FILE_BYTES, MAX_STORAGE_BYTES, MAX_STORAGE_BYTES_PER_USER } = require('../config');
+const {
+  formatBytes,
+  downloadBasename,
+  safeUnlink,
+  resolveSafeFilePath,
+  safeDiskName,
+} = require('../utils/file');
+const { MAX_FILE_BYTES, MAX_STORAGE_BYTES } = require('../config');
 const logger = require('../utils/logger');
 const { extractPadTokens, hasValidUnlockToken } = require('../middlewares/security');
 const storageQuota = require('./storageQuota');
@@ -64,21 +71,16 @@ class FileService {
     return this.store.findFileById(fileId) || null;
   }
 
-  getPadForFileById(fileId: string): Pad | null {
-    const file = this.store.findFileById(fileId);
-    if (!file || file.padId == null) return null;
-    return this.store.findPadById(file.padId) || null;
-  }
-
   async upload(req: any, res: any) {
     const contentType = req.headers['content-type'] || '';
     if (!contentType.startsWith('multipart/form-data')) {
       throw BadRequestError('multipart/form-data required');
     }
 
+    busboyModule ??= require('busboy');
     let busboy;
     try {
-      busboy = Busboy({
+      busboy = busboyModule({
         headers: req.headers,
         defParamCharset: 'utf8',
         limits: { files: 1, fileSize: MAX_FILE_BYTES, fields: 8, parts: 9 },
@@ -99,17 +101,30 @@ class FileService {
     // owned by the store and must survive even if cleanup runs.
     let committed = false;
     let writeStream: ReturnType<typeof fs.createWriteStream> | null = null;
+    let writeStreamOpened = false;
     let fileWritePromise: Promise<void> | null = null;
     let fileSeen = false;
     let fileLimitReached = false;
+    let streamQuotaExceeded = false;
     let finished = false;
     let aborted = false;
     let busboyFinished = false;
     let uploadAccessDenied = false;
 
     const cleanupPartialFile = () => {
-      if (writeStream) {
-        writeStream.destroy();
+      const ws = writeStream;
+      const savedPart = partPath;
+      if (ws) {
+        if (!writeStreamOpened && savedPart) {
+          // Ensure a delayed async fs.open cannot leave behind a 0-byte `.part`.
+          ws.once('open', () => {
+            try {
+              ws.destroy();
+            } catch {}
+            void safeUnlink(savedPart);
+          });
+        }
+        ws.destroy();
         writeStream = null;
       }
       // Two shapes of leftover, and both are invisible to TTL cleanup (which
@@ -173,12 +188,11 @@ class FileService {
         }
 
         const id = generateId();
-        const safeName = originalName.replace(/[^a-zA-Z0-9._-]/g, '_') || 'file';
-        const filename = `${id}_${safeName}`;
+        const filename = safeDiskName(id, originalName);
         filePath = path.join(this.store.FILES_DIR, filename);
         partPath = `${filePath}.part`;
 
-        // Early access check
+        // Early access check (best-effort when padId precedes file part)
         if (padIdField !== null) {
           const earlyPad = this.store.findPadById(padIdField);
           if (earlyPad && !this.canAccessPad(req.userId, earlyPad)) {
@@ -187,6 +201,7 @@ class FileService {
             return;
           }
         }
+        const baseGlobalUsed = storageQuota.used(this.store.sumFileBytes());
 
         fileInfo = {
           id,
@@ -200,6 +215,9 @@ class FileService {
         } as import('../types').FileInfo;
 
         writeStream = fs.createWriteStream(partPath, { flags: 'wx' });
+        writeStream.once('open', () => {
+          writeStreamOpened = true;
+        });
         fileWritePromise = new Promise((resolve, reject) => {
           writeStream.on('finish', resolve);
           writeStream.on('error', reject);
@@ -214,7 +232,15 @@ class FileService {
 
         file.pipe(writeStream);
         file.on('data', (chunk: Buffer) => {
-          if (fileInfo) fileInfo.size += chunk.length;
+          if (fileInfo) {
+            fileInfo.size += chunk.length;
+            if (!streamQuotaExceeded && baseGlobalUsed + fileInfo.size > MAX_STORAGE_BYTES) {
+              streamQuotaExceeded = true;
+              file.unpipe(writeStream);
+              file.resume();
+              if (writeStream) writeStream.destroy(new Error('Storage quota exceeded'));
+            }
+          }
         });
       }
     );
@@ -233,6 +259,7 @@ class FileService {
         if (!fileSeen || !fileInfo) return fail(400, 'file required');
         if (fileLimitReached)
           return fail(413, `File too large (max ${formatBytes(MAX_FILE_BYTES)})`);
+        if (streamQuotaExceeded) return fail(413, 'Storage quota exceeded');
 
         try {
           await fileWritePromise;
@@ -240,6 +267,7 @@ class FileService {
           if (finished || aborted) return;
           if (fileLimitReached)
             return fail(413, `File too large (max ${formatBytes(MAX_FILE_BYTES)})`);
+          if (streamQuotaExceeded) return fail(413, 'Storage quota exceeded');
           logger.error({ err }, 'Failed to save upload');
           return fail(500, 'Failed to save upload');
         }
@@ -278,30 +306,14 @@ class FileService {
         // ── Storage quota ────────────────────────────────────────────
         const incomingSize = fileInfo ? fileInfo.size : 0;
         const quotaOwner = resolveFileOwner(req.userId, targetPad);
-        const releaseQuota = storageQuota.reserve(incomingSize, quotaOwner);
+        let releaseQuota: () => void;
         try {
-          const usedTotal = storageQuota.used(this.store.sumFileBytes());
-          if (usedTotal > MAX_STORAGE_BYTES) {
-            logger.warn('upload rejected: instance storage quota exceeded', {
-              used: usedTotal,
-              incomingSize,
-              limit: MAX_STORAGE_BYTES,
-            });
-            return fail(413, 'Storage quota exceeded');
-          }
-          if (quotaOwner) {
-            const usedByUser = storageQuota.usedBy(this.store.sumFileBytes(quotaOwner), quotaOwner);
-            if (usedByUser > MAX_STORAGE_BYTES_PER_USER) {
-              logger.warn('upload rejected: per-account storage quota exceeded', {
-                ownerUserId: quotaOwner,
-                used: usedByUser,
-                incomingSize,
-                limit: MAX_STORAGE_BYTES_PER_USER,
-              });
-              return fail(413, 'Storage quota exceeded for this account');
-            }
-          }
-
+          releaseQuota = storageQuota.reserveChecked(this.store, incomingSize, quotaOwner);
+        } catch (err: any) {
+          if (err?.code === 'STORAGE_QUOTA') return fail(413, err.message);
+          throw err;
+        }
+        try {
           // Promote the completed `.part` file to its final name.
           if (!partPath || !filePath) return fail(500, 'Upload target missing');
           try {
@@ -314,9 +326,22 @@ class FileService {
 
           if (finished || aborted) return cleanupPartialFile();
 
+          // Re-check pad existence, access & lock synchronously after async rename
+          // so concurrent trashing/locking cannot produce orphan file rows.
+          const confirmedPad = this.store.findPadById(targetPadId);
+          if (!confirmedPad) return fail(404, 'Pad not found');
+          if (!this.canAccessPad(req.userId, confirmedPad)) return fail(403, 'Access denied');
+          if (
+            confirmedPad.password &&
+            (!this.padService ||
+              !hasValidUnlockToken(this.padService, extractPadTokens(req), confirmedPad.id))
+          ) {
+            return fail(403, 'Pad locked');
+          }
+
           if (!fileInfo) return fail(500, 'File info missing');
           const finalInfo = fileInfo as import('../types').FileInfo;
-          finalInfo.ownerUserId = resolveFileOwner(req.userId, targetPad);
+          finalInfo.ownerUserId = quotaOwner;
           finalInfo.padId = targetPadId;
 
           this.store.createFile(finalInfo);
@@ -328,7 +353,8 @@ class FileService {
           this.broadcast.toPad(
             finalInfo.padId,
             { type: 'file-added', padId: finalInfo.padId, file: finalInfo },
-            excludeWsId
+            excludeWsId,
+            finalInfo.ownerUserId ? (ws) => Boolean(ws.userId) : undefined
           );
           finished = true;
           if (!res.headersSent) res.json(finalInfo);
@@ -363,7 +389,7 @@ class FileService {
     ) {
       throw ForbiddenError('Pad locked');
     }
-    const filepath = path.join(this.store.FILES_DIR, file.filename);
+    const filepath = resolveSafeFilePath(this.store.FILES_DIR, file.filename);
     return { file, filepath };
   }
 
@@ -380,40 +406,16 @@ class FileService {
     const pad = this.store.findPadById(file.padId);
     if (!pad) throw NotFoundError('Pad not found');
 
-    // Permission check — ownership is the primary gate.
-    //
-    // The old rule short-circuited on "pad is public" and then ignored
-    // ownership entirely. That was written for a single-user local notepad; on
-    // a public deployment it means any self-registered identity can delete
-    // anyone else's file, and registration is open to anyone
-    // (POST /api/auth/register). User codes are persisted in SQLite and the
-    // session cookie lives 30 days, so identity is not actually ephemeral —
-    // ownership is a reliable gate.
-    const padIsPublic = isPublicPad(pad);
-    if (file.ownerUserId) {
-      if (userId !== file.ownerUserId && !isAdminUser) {
-        if (!this.canManagePad(userId, isAdminUser, pad)) {
-          throw ForbiddenError('Access denied');
-        }
-      }
-    } else if (padIsPublic && userId) {
-      // Unowned file on a public pad (legacy / guest upload): any
-      // authenticated user may remove it. Owned pads never produce unowned
-      // files, so this does not weaken private-pad safety.
-    } else {
-      // Unowned file (e.g. uploaded by a guest to a public pad). The route
-      // already rejects anonymous deletions of unowned files with 401, so here
-      // any authenticated user may remove it. Restricted (owned) pads never
-      // produce unowned files, so this does not weaken private-pad safety.
-      if (!userId && !isAdminUser) {
-        throw ForbiddenError('Access denied');
-      }
+    // Permission check — ownership / pad-manage / authenticated legacy upload.
+    if (!canModifyFile(userId, isAdminUser, file, pad)) {
+      throw ForbiddenError('Access denied');
     }
 
+    const filepath = resolveSafeFilePath(this.store.FILES_DIR, file.filename);
     this.store.removeFile(fileId);
     // Awaited so the response reflects the file actually being gone; async
     // unlink instead of unlinkSync keeps disk I/O off the event loop.
-    await safeUnlink(path.join(this.store.FILES_DIR, file.filename));
+    await safeUnlink(filepath);
     this.broadcast.toPad(
       file.padId,
       { type: 'file-deleted', padId: file.padId, fileId },
@@ -460,7 +462,13 @@ class FileService {
     }
     // Disk cleanup after DB is consistent; safeUnlink swallows ENOENT.
     await Promise.all(
-      toDelete.map((file) => safeUnlink(path.join(this.store.FILES_DIR, file.filename)))
+      toDelete.map((file) => {
+        try {
+          return safeUnlink(resolveSafeFilePath(this.store.FILES_DIR, file.filename));
+        } catch {
+          return Promise.resolve();
+        }
+      })
     );
     return { ok: true, cleared: toDelete.length };
   }

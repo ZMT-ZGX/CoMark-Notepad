@@ -1,11 +1,11 @@
 'use strict';
 
 const express = require('express');
-const QRCode = require('qrcode');
 const { getLanIP } = require('../utils/file');
 
-// Cache LAN IP at module load time — it rarely changes during runtime
+// Cache LAN IP and generated QR SVG at module scope.
 const CACHED_LAN_IP = getLanIP();
+let cachedQr: { url: string; svg: string } | null = null;
 
 function createRouter(db: any, getServerPort: (() => number) | null) {
   const router = express.Router();
@@ -46,13 +46,25 @@ function createRouter(db: any, getServerPort: (() => number) | null) {
     }
   });
 
-  // QR code
+  // QR code (lazy-load `qrcode` on demand and cache rendered SVG)
   router.get('/qrcode', async (req: any, res: any, next: any) => {
     try {
       const port = getServerPort ? getServerPort() : 8000;
-      const url = `http://${CACHED_LAN_IP}:${port}`;
-      const svg = await QRCode.toString(url, { type: 'svg', margin: 2, width: 200 });
-      res.type('image/svg+xml').send(svg);
+      let url = `http://${CACHED_LAN_IP}:${port}`;
+      const rawPublicOrigin = process.env.PUBLIC_ORIGIN;
+      if (rawPublicOrigin) {
+        try {
+          const parsed = new URL(rawPublicOrigin);
+          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            url = parsed.origin;
+          }
+        } catch {}
+      }
+      if (!cachedQr || cachedQr.url !== url) {
+        const QRCode = require('qrcode');
+        cachedQr = { url, svg: await QRCode.toString(url, { type: 'svg', margin: 2, width: 200 }) };
+      }
+      res.type('image/svg+xml').send(cachedQr.svg);
     } catch (err) {
       next(err);
     }

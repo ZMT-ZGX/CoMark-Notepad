@@ -6,41 +6,27 @@
  * Services depend on this class instead of the individual `db/*` modules.
  * Swapping to another backend only requires replacing this implementation
  * while keeping the DataStore interface contract.
- *
- * ── Interface ────────────────────────────────────────────────────────
- *  Pad:          findPadById · createPad · updatePadText · updatePadPassword
- *                removePad · findAllPads · findAllPadMeta · countPads · padExists
- *  File:         findFileById · findAllFiles · createFile · sumFileBytes
- *                removeFile · removeFilesByPadId · removeFilesMany · removeExpiredFiles
- *  User:         userExists · createUser · findUserByCode · findAllUsers
- *                setUserDisplayName
- *  WriteGrant:   findWriteGrant · findAllWriteGrants · upsertWriteGrant
- *                removeWriteGrant · touchWriteGrant
- *  Invitation:   createInvitation · findInvitationByToken · removeInvitation
- *                hasAccessGrant · addAccessGrant
- *                listInvitationsByCreator · listGrantsByGrantee
- *  Persistence:  flushSync  (closes SQLite on shutdown)
- *  Meta:         rawStore · FILES_DIR
  */
 
-import type { DataStore, IJSONStore, SearchRow } from '../types';
+import type { DataStore, SearchRow } from '../types';
 
-// Type the db module so the class gets real method signatures instead of `any`.
 interface DbModule {
-  store: IJSONStore;
   FILES_DIR: string;
   pads: {
     findById(id: number): any;
     findByIdMeta(id: number): any;
-    findAll(): any[];
     findAllMeta(): any[];
     findAllMetaWithHead(): any[];
     count(): number;
     create(pad: any): any;
     updateText(id: number, text: string): any;
     updateTitle(id: number, title: string | null): any;
-    updatePassword(id: number, hash: string | null): any;
+    updatePassword(id: number, hash: string | null, expectedHash?: string | null): any;
     remove(id: number): void;
+    purgeTrashedPad(id: number): {
+      purged: boolean;
+      files: Array<{ id: string; filename: string }>;
+    };
     softDeletePad(id: number, deletedAt: number): boolean;
     restorePad(id: number): any;
     findTrashPadMetaById(id: number): any;
@@ -48,22 +34,16 @@ interface DbModule {
     findExpiredTrash(ttlMs: number): Array<{ id: number }>;
     searchPads(matchQuery: string, padIds: number[], shortTokens?: string[]): SearchRow[];
     searchPadsLike(tokens: string[], padIds: number[]): SearchRow[];
-    getPadSearchContent(padId: number): string;
-    likeSnippet(content: string, tokens: string[]): string;
-    searchSnippet(matchQuery: string, padId?: number): string;
   };
   files: {
     findById(id: string): any;
-    findAll(): any[];
     findByPadId(padId: number): any[];
     findByPadIds(padIds: number[]): any[];
     findWithoutPad(): any[];
     create(info: any): any;
     sumBytes(ownerUserId?: string | null): number;
     remove(id: string): void;
-    removeByPadId(padId: number): void;
     removeMany(ids: string[]): void;
-    removeExpired(ttlMs: number): any[];
   };
   users: {
     exists(code: string): boolean;
@@ -83,13 +63,13 @@ interface DbModule {
     writeSnapshot(rev: any, maxPerPad: number): any;
     listRevisions(padId: number): any[];
     findRevision(padId: number, revisionId: number): any;
-    countRevisions(padId: number): number;
   };
   invitations: {
     create(invite: any): any;
     findByToken(token: string): any;
     remove(token: string): any;
     hasAccessGrant(grantor: string | null, grantee: string | null): boolean;
+    listGrantorCodesByGrantee(grantee: string): Set<string>;
     addGrant(grant: any): void;
     listByCreator(code: string | null): any[];
     listGrantsByGrantee(code: string | null): any[];
@@ -98,12 +78,10 @@ interface DbModule {
 
 class SqliteDataStore implements DataStore {
   private db: DbModule;
-  rawStore: DataStore['rawStore'];
   FILES_DIR: string;
 
   constructor(db: DbModule) {
     this.db = db;
-    this.rawStore = db.store;
     this.FILES_DIR = db.FILES_DIR;
   }
 
@@ -114,9 +92,6 @@ class SqliteDataStore implements DataStore {
   findPadMetaById(id: number) {
     return this.db.pads.findByIdMeta(id);
   }
-  findAllPads() {
-    return this.db.pads.findAll();
-  }
   findAllPadMeta() {
     return this.db.pads.findAllMeta();
   }
@@ -125,9 +100,6 @@ class SqliteDataStore implements DataStore {
   }
   countPads() {
     return this.db.pads.count();
-  }
-  padExists(id: number) {
-    return !!this.db.pads.findById(id);
   }
   createPad(pad: any) {
     return this.db.pads.create(pad);
@@ -138,11 +110,14 @@ class SqliteDataStore implements DataStore {
   updatePadTitle(id: number, title: string | null) {
     return this.db.pads.updateTitle(id, title);
   }
-  updatePadPassword(id: number, hash: string | null) {
-    return this.db.pads.updatePassword(id, hash);
+  updatePadPassword(id: number, hash: string | null, expectedHash?: string | null) {
+    return this.db.pads.updatePassword(id, hash, expectedHash);
   }
   removePad(id: number) {
     return this.db.pads.remove(id);
+  }
+  purgeTrashedPad(id: number) {
+    return this.db.pads.purgeTrashedPad(id);
   }
 
   // ── Soft delete / trash ────────────────────────────────────────
@@ -163,9 +138,6 @@ class SqliteDataStore implements DataStore {
   }
 
   // ── Revision history ───────────────────────────────────────────
-  // One transaction: snapshot + prune + throttle bookkeeping. There is
-  // deliberately no separate create/prune/bookkeep entry point on the facade —
-  // three independent commits left the bookkeeping able to trail the rows.
   writeSnapshot(
     rev: { padId: number; text: string; textVersion: number; authorCode: string | null },
     maxPerPad: number
@@ -178,16 +150,10 @@ class SqliteDataStore implements DataStore {
   findRevision(padId: number, revisionId: number) {
     return this.db.revisions.findRevision(padId, revisionId);
   }
-  countRevisions(padId: number) {
-    return this.db.revisions.countRevisions(padId);
-  }
 
   // ── File ───────────────────────────────────────────────────────
   findFileById(id: string) {
     return this.db.files.findById(id);
-  }
-  findAllFiles() {
-    return this.db.files.findAll();
   }
   findFilesByPadId(padId: number) {
     return this.db.files.findByPadId(padId);
@@ -207,14 +173,8 @@ class SqliteDataStore implements DataStore {
   removeFile(id: string) {
     return this.db.files.remove(id);
   }
-  removeFilesByPadId(padId: number) {
-    return this.db.files.removeByPadId(padId);
-  }
   removeFilesMany(ids: string[]) {
     return this.db.files.removeMany(ids);
-  }
-  removeExpiredFiles(ttlMs: number) {
-    return this.db.files.removeExpired(ttlMs);
   }
 
   // ── User ───────────────────────────────────────────────────────
@@ -264,6 +224,9 @@ class SqliteDataStore implements DataStore {
   hasAccessGrant(grantor: string | null, grantee: string | null) {
     return this.db.invitations.hasAccessGrant(grantor, grantee);
   }
+  listGrantorCodesByGrantee(grantee: string) {
+    return this.db.invitations.listGrantorCodesByGrantee(grantee);
+  }
   addAccessGrant(grant: any) {
     return this.db.invitations.addGrant(grant);
   }
@@ -281,30 +244,10 @@ class SqliteDataStore implements DataStore {
   searchPadsLike(tokens: string[], padIds: number[]) {
     return this.db.pads.searchPadsLike(tokens, padIds);
   }
-  getPadSearchContent(padId: number) {
-    return this.db.pads.getPadSearchContent(padId);
-  }
-  likeSnippet(content: string, tokens: string[]) {
-    return this.db.pads.likeSnippet(content, tokens);
-  }
-  searchSnippet(matchQuery: string, padId?: number) {
-    return this.db.pads.searchSnippet(matchQuery, padId);
-  }
-
-  // ── Persistence ────────────────────────────────────────────────
-  // save() and flush() are no-ops with SQLite (auto-committed writes).
-  // Kept to satisfy the DataStore interface for any legacy callers.
-  save() {}
-  flush(): Promise<void> {
-    return Promise.resolve();
-  }
-  flushSync() {
-    return this.db.store.flushSync();
-  }
 }
 
 function createDataStore(db: DbModule): DataStore {
   return new SqliteDataStore(db);
 }
 
-module.exports = { createDataStore, SqliteDataStore };
+module.exports = { createDataStore };

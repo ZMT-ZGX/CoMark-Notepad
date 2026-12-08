@@ -10,9 +10,7 @@ import type {
   FileInfo,
   SearchRow,
 } from '../types';
-const path = require('path');
 const logger = require('../utils/logger');
-const DiffMatchPatch = require('diff-match-patch');
 const {
   NotFoundError,
   ForbiddenError,
@@ -21,9 +19,8 @@ const {
   AppError,
 } = require('../utils/errors');
 const { canAccessPad, canAccessFile, canManagePad } = require('../utils/auth');
-const { hashPassword, verifyPassword } = require('../auth/password');
-const { generateId } = require('../utils/crypto');
-const { safeUnlink } = require('../utils/file');
+const { hashPassword, verifyPassword, generateId } = require('../utils/crypto');
+const { safeUnlink, resolveSafeFilePath } = require('../utils/file');
 const { safeClose } = require('../ws/close');
 const {
   MAX_PADS,
@@ -44,12 +41,15 @@ class PadService {
   // Reuse a single diff-match-patch instance across applyPatch calls to
   // avoid rebuilding its internal tables on every incoming patch.
   dmp: any;
-  patchReceipts: Map<string, { padId: number; expires: number }>;
+  patchReceipts: Map<string, { padId: number; resultVersion: number; expires: number }>;
   // Derived titles that a `pad-updated` frame has already announced, per pad,
   // and the pending debounced announces. A tab label only changes when the
   // body's first line does, so the frames are rare compared to edits.
   announcedTitles: Map<number, string | null>;
+  lastTitleHeads: Map<number, string>;
   titleTimers: Map<number, ReturnType<typeof setTimeout>>;
+  private hasGrantFn: (grantor: string | null, grantee: string | null) => boolean;
+  private findPadFn: (id: number) => Pad | undefined;
 
   constructor(
     store: DataStore,
@@ -61,11 +61,14 @@ class PadService {
     this.broadcast = broadcast;
     this.getPadClients = getPadClients;
     this.versionService = versionService;
-    this.dmp = new DiffMatchPatch();
+    this.dmp = null;
     this.patchReceipts = new Map();
     this.unlockTokens = new Map();
     this.announcedTitles = new Map();
+    this.lastTitleHeads = new Map();
     this.titleTimers = new Map();
+    this.hasGrantFn = this.store.hasAccessGrant.bind(this.store);
+    this.findPadFn = this.store.findPadById.bind(this.store);
     this.unlockCleanupTimer = setInterval(() => {
       const now = Date.now();
       for (const [token, entry] of this.unlockTokens) {
@@ -97,8 +100,16 @@ class PadService {
     return pad.title || derivePadTitle(pad.head ?? pad.text) || null;
   }
 
+  private getDmp(): any {
+    if (!this.dmp) {
+      const DiffMatchPatch = require('diff-match-patch');
+      this.dmp = new DiffMatchPatch();
+    }
+    return this.dmp;
+  }
+
   private broadcastPadEvent(pad: { ownerUserId: string | null }, data: any): void {
-    const hasGrantFn = this.store.hasAccessGrant.bind(this.store);
+    const hasGrantFn = this.hasGrantFn;
     this.broadcast.toAll(data, (ws) => {
       if (!pad.ownerUserId) return true;
       if (!ws.userId) return false;
@@ -106,17 +117,12 @@ class PadService {
     });
   }
 
-  /**
-   * Tell the clients when a text write changed a pad's DERIVED title, so the
-   * tab labels of collaborators do not go stale. Only unnamed pads are
-   * affected — an explicit title does not follow the body — and a label only
-   * changes when the first line does, so this fires at most once per debounce
-   * window per pad, and never on the common edit that leaves the label alone.
-   * The frame carries no title for a locked pad (see padMeta).
-   */
   private announceTitleIfChanged(pad: Pad): void {
     if (pad.title || pad.password) return;
-    const label = derivePadTitle(pad.text);
+    const head = pad.text.length > 400 ? pad.text.slice(0, 400) : pad.text;
+    if (this.lastTitleHeads.get(pad.id) === head) return;
+    this.lastTitleHeads.set(pad.id, head);
+    const label = derivePadTitle(head);
     if (this.announcedTitles.get(pad.id) === label) return;
     this.announcedTitles.set(pad.id, label);
     if (this.titleTimers.has(pad.id)) return;
@@ -163,12 +169,18 @@ class PadService {
     // Immediate, unlike the debounced announce of a derived title: the user
     // just asked for this one and should see every tab update at once.
     this.announcedTitles.delete(padId);
+    this.lastTitleHeads.delete(padId);
     this.broadcastPadEvent(updated, { type: 'pad-updated', pad: this.padMeta(updated) });
     return { ok: true, title };
   }
 
   createUnlockToken(padId: number): string {
     const token = generateId() + generateId();
+    while (this.unlockTokens.size >= 10000) {
+      const oldest = this.unlockTokens.keys().next().value;
+      if (!oldest) break;
+      this.unlockTokens.delete(oldest);
+    }
     this.unlockTokens.set(token, { padId, expires: Date.now() + UNLOCK_TOKEN_TTL_MS });
     return token;
   }
@@ -185,29 +197,26 @@ class PadService {
   }
 
   canAccessPad(userId: string | null, pad: Pad): boolean {
-    return canAccessPad(userId, pad, this.store.hasAccessGrant.bind(this.store));
+    return canAccessPad(userId, pad, this.hasGrantFn);
   }
 
   canAccessFile(userId: string | null, file: FileInfo): boolean {
-    return canAccessFile(
-      userId,
-      file,
-      this.store.findPadById.bind(this.store),
-      this.store.hasAccessGrant.bind(this.store)
-    );
+    return canAccessFile(userId, file, this.findPadFn, this.hasGrantFn);
   }
 
   canManagePad(userId: string | null, isAdminUser: boolean, pad: Pad): boolean {
     return canManagePad(userId, isAdminUser, pad);
   }
 
-  getPadById(padId: number): Pad | null {
-    return this.store.findPadById(padId) || null;
-  }
-
   /** Metadata-only lookup (no body read) — lock/permission checks. */
   getPadMetaById(padId: number): Pad | null {
     return this.store.findPadMetaById(padId) || null;
+  }
+
+  private revokeUnlockTokensForPad(padId: number): void {
+    for (const [token, entry] of this.unlockTokens) {
+      if (entry.padId === padId) this.unlockTokens.delete(token);
+    }
   }
 
   async getPad(userId: string | null, padId: number): Promise<Pad> {
@@ -220,35 +229,37 @@ class PadService {
   }
 
   async getState(userId: string | null, unlockTokens: string[] = []) {
-    const hasGrantFn = this.store.hasAccessGrant.bind(this.store);
-    // Metadata only: rendering the sidebar needs ownership, not document
-    // bodies, and every pad-created/updated/deleted broadcast makes every
-    // connected client re-request this endpoint. The rows do carry the start
-    // of each body (`head`) — just enough to derive a title, never the body.
     const pads = this.store.findAllPadMetaWithHead();
-    const accessiblePads = pads.filter((p) => canAccessPad(userId, p, hasGrantFn));
-    // Password-protected pads: hide file metadata until the pad is unlocked
-    // for this request. canAccessPad still returns true for public-but-locked
-    // pads (so they show in the sidebar with hasPassword), but their file
-    // names/ids must not leak without a valid unlock token.
-    const unlockedPadIds = accessiblePads
-      .filter((p) => !p.password || unlockTokens.some((t) => this.isValidUnlockToken(t, p.id)))
-      .map((p) => p.id);
-    const unlocked = new Set(unlockedPadIds);
+    const grantedOwners = userId ? this.store.listGrantorCodesByGrantee(userId) : null;
+    const accessiblePads = pads.filter(
+      (p) =>
+        !p.ownerUserId ||
+        (userId !== null && (p.ownerUserId === userId || grantedOwners!.has(p.ownerUserId)))
+    );
+    const unlockedPadIds: number[] = [];
+    const unlocked = new Set<number>();
+    for (const p of accessiblePads) {
+      if (!p.password || unlockTokens.some((t) => this.isValidUnlockToken(t, p.id))) {
+        unlockedPadIds.push(p.id);
+        unlocked.add(p.id);
+      }
+    }
 
-    // A pad-scoped file is visible only when its pad is accessible AND
-    // unlocked, so the query starts from that pad set instead of materializing
-    // every file row and discarding most of it. /api/state is re-pulled by
-    // every connected client on every pad event, which made the full scan the
-    // hottest read in the instance (bench: "state" — 7.8 ms p50 at 10k rows,
-    // of which 80% were invisible to the caller). Files with no pad
-    // attribution are the one exception: ownership gates them alone.
-    const candidates = [
-      ...this.store.findFilesByPadIds(unlockedPadIds),
-      ...this.store.findFilesWithoutPad(),
-    ].sort((a, b) => b.createdAt - a.createdAt); // the order findAll() gave
-
-    const files = candidates.filter((f) => this.canAccessFile(userId, f));
+    const padFiles = this.store.findFilesByPadIds(unlockedPadIds);
+    const visiblePadFiles = userId ? padFiles : padFiles.filter((f) => !f.ownerUserId);
+    const orphanFiles = this.store.findFilesWithoutPad();
+    let files: FileInfo[];
+    if (orphanFiles.length === 0) {
+      files = visiblePadFiles;
+    } else {
+      const visibleOrphans = orphanFiles.filter(
+        (f) => !f.ownerUserId || (userId !== null && f.ownerUserId === userId)
+      );
+      files =
+        visibleOrphans.length === 0
+          ? visiblePadFiles
+          : [...visiblePadFiles, ...visibleOrphans].sort((a, b) => b.createdAt - a.createdAt);
+    }
     return {
       // The title follows the same reveal rule as the files: it is derived
       // from the body, so a locked pad's stays hidden until it is unlocked.
@@ -289,6 +300,7 @@ class PadService {
     snippet?: string;
   }> {
     const raw = String(rawQuery || '')
+      .replace(/[\u0000-\u001f\u007f]/g, ' ')
       .trim()
       .slice(0, 200);
     if (!raw) return [];
@@ -309,9 +321,14 @@ class PadService {
     // must not leak through search without a valid unlock token. The rows
     // carry the start of each body so a hit can be labelled with its title —
     // revealable here because the pad has just passed the unlock check.
+    const grantedOwners = userId ? this.store.listGrantorCodesByGrantee(userId) : null;
     const accessible = this.store
       .findAllPadMetaWithHead()
-      .filter((pad) => this.canAccessPad(userId, pad));
+      .filter(
+        (pad) =>
+          !pad.ownerUserId ||
+          (userId !== null && (pad.ownerUserId === userId || grantedOwners!.has(pad.ownerUserId)))
+      );
     const readable = new Map(
       accessible
         .filter(
@@ -332,29 +349,31 @@ class PadService {
     const padIds = [...readable.keys()];
     if (padIds.length === 0) return results;
 
-    const words = raw.split(/\s+/).filter(Boolean);
+    const words = raw.split(/\s+/).filter(Boolean).slice(0, 10);
     const long = words.filter((w) => Array.from(w).length >= 3);
     const short = words.filter((w) => Array.from(w).length < 3);
 
-    let rows: SearchRow[];
-    let matchQuery = '';
+    let rows: SearchRow[] = [];
     if (long.length > 0) {
-      // Each token as a quoted phrase, ANDed so multi-term narrows results.
-      matchQuery = long.map((t) => `"${t.replace(/"/g, '""')}"`).join(' AND ');
-      rows = this.store.searchPads(matchQuery, padIds, short);
+      try {
+        rows = this.store.searchPads(
+          long.map((t) => `"${t.replace(/"/g, '""')}"`).join(' AND '),
+          padIds,
+          short
+        );
+      } catch (err) {
+        logger.warn({ err }, 'FTS5 search failed, returning empty match set');
+        rows = [];
+      }
     } else {
       rows = this.store.searchPadsLike(short, padIds);
     }
     for (const r of rows) {
-      const snippet =
-        long.length > 0
-          ? this.store.searchSnippet(matchQuery, r.id)
-          : this.store.likeSnippet(this.store.getPadSearchContent(r.id), short);
       results.push({
         id: r.id,
         title: this.titleOf(readable.get(r.id)!),
         content: r.content,
-        snippet,
+        snippet: r.snippet,
       });
     }
     return results;
@@ -365,7 +384,7 @@ class PadService {
   // `pad` carries the authoritative server state so the client can reset its
   // shadow and avoid permanent divergence. Always returns a structured result
   // (never null): missing pad / access denied / locked all use { ok:false, ... }.
-  async applyPatch(
+  applyPatch(
     userId: string | null,
     padId: number,
     patchText: string,
@@ -391,11 +410,19 @@ class PadService {
       return { ok: false, locked: true, pad };
     }
 
-    if (operationId) {
-      const receipt = this.patchReceipts.get(operationId);
-      if (receipt && receipt.padId === padId) {
-        // The database may already contain this operation if its ACK was lost.
-        return { ok: true, duplicate: true, pad };
+    const receiptKey = operationId ? `${padId}:${userId ?? 'anon'}:${operationId}` : null;
+    if (receiptKey) {
+      const receipt = this.patchReceipts.get(receiptKey);
+      if (receipt) {
+        if (Date.now() <= receipt.expires) {
+          if (pad.textVersion === receipt.resultVersion) {
+            return { ok: true, duplicate: true, pad };
+          }
+          // Another peer updated the pad after the ack was lost; force client
+          // resync instead of echoing the newer version as this op's ack.
+          return { ok: false, pad };
+        }
+        this.patchReceipts.delete(receiptKey);
       }
     }
 
@@ -418,7 +445,7 @@ class PadService {
       return { ok: false, pad };
     }
 
-    const dmp = this.dmp;
+    const dmp = this.getDmp();
     let patches;
     try {
       patches = dmp.patch_fromText(patchText);
@@ -426,8 +453,11 @@ class PadService {
       logger.warn('applyPatch: malformed patch', { padId, error: (e as Error).message });
       return { ok: false, pad };
     }
+    if (!Array.isArray(patches) || patches.length === 0) {
+      return { ok: false, pad };
+    }
     const [newText, results] = dmp.patch_apply(patches, pad.text);
-    if (!Array.isArray(results) || results.some((r) => !r)) {
+    if (!Array.isArray(results) || results.some((r) => !r) || newText === pad.text) {
       logger.warn('applyPatch: patch_apply failed', { padId, results });
       return { ok: false, pad };
     }
@@ -440,7 +470,7 @@ class PadService {
         padId,
         length: newText.length,
       });
-      return { ok: false, pad };
+      return { ok: false, tooLarge: true, pad };
     }
 
     const updated = this.store.updatePadText(padId, newText);
@@ -454,8 +484,13 @@ class PadService {
     // A write to the first line renames an unnamed pad for everyone looking at it.
     this.announceTitleIfChanged(updated);
 
-    if (operationId) {
-      this.patchReceipts.set(operationId, { padId, expires: Date.now() + 24 * 60 * 60 * 1000 });
+    if (receiptKey) {
+      this.patchReceipts.delete(receiptKey);
+      this.patchReceipts.set(receiptKey, {
+        padId,
+        resultVersion: updated.textVersion,
+        expires: Date.now() + 24 * 60 * 60 * 1000,
+      });
       while (this.patchReceipts.size > 10000) {
         const oldest = this.patchReceipts.keys().next().value;
         if (!oldest) break;
@@ -491,7 +526,8 @@ class PadService {
     padId: number,
     text: string,
     excludeWsId: string | null,
-    baseVersion: number | null = null
+    baseVersion: number | null = null,
+    isAdminUser = false
   ) {
     // The version check needs only the meta columns — dragging the full body
     // out of SQLite just to compare one integer made every full-text save pay
@@ -499,7 +535,7 @@ class PadService {
     // merges against the authoritative body, so it fetches the full pad then.
     const pad = this.store.findPadMetaById(padId);
     if (!pad) throw NotFoundError('Pad not found');
-    if (!this.canAccessPad(userId, pad)) throw ForbiddenError('Access denied');
+    if (!isAdminUser && !this.canAccessPad(userId, pad)) throw ForbiddenError('Access denied');
     // Pad lock is enforced by requirePadUnlock on the HTTP routes that call this.
 
     // Conditional update: the HTTP full-text fallback only overwrites when the
@@ -584,12 +620,15 @@ class PadService {
     const hash = newPassword ? await hashPassword(newPassword) : null;
     if (newPassword && !hash) throw BadRequestError('Invalid password');
 
-    const updated = this.store.updatePadPassword(padId, hash);
-    if (!updated) throw NotFoundError('Pad not found');
-
-    for (const [token, entry] of this.unlockTokens) {
-      if (entry.padId === padId) this.unlockTokens.delete(token);
+    const updated = this.store.updatePadPassword(padId, hash, pad.password);
+    if (!updated) {
+      if (this.store.findPadMetaById(padId)) {
+        throw new AppError('Pad password changed concurrently', 409, 'CONFLICT');
+      }
+      throw NotFoundError('Pad not found');
     }
+
+    this.revokeUnlockTokensForPad(padId);
 
     let newToken = null;
     const clients = this.getPadClients ? this.getPadClients(padId) : undefined;
@@ -642,14 +681,13 @@ class PadService {
 
     this.store.softDeletePad(padId, Date.now());
     this.announcedTitles.delete(padId);
+    this.lastTitleHeads.delete(padId);
     clearTimeout(this.titleTimers.get(padId));
     this.titleTimers.delete(padId);
 
     // Unlock tokens are cleared on trash: a restored pad must be re-unlocked
     // (§5.3 — tokens do not survive the trash round-trip).
-    for (const [token, entry] of this.unlockTokens) {
-      if (entry.padId === padId) this.unlockTokens.delete(token);
-    }
+    this.revokeUnlockTokensForPad(padId);
 
     this.broadcastPadEvent(pad, { type: 'pad-deleted', padId });
     return { ok: true, trashed: true };
@@ -741,7 +779,14 @@ class PadService {
     if (!full) throw NotFoundError('Pad not found');
     this.versionService.forceSnapshot(full, userId);
 
-    const updated = await this.updateText(userId, padId, rev.text, excludeWsId, baseVersion);
+    const updated = await this.updateText(
+      userId,
+      padId,
+      rev.text,
+      excludeWsId,
+      baseVersion,
+      isAdminUser
+    );
     if (updated && (updated as any).conflict) {
       // Raced between the pre-check and the write: report the conflict; the
       // only side effect is a faithful snapshot of the unchanged pad, which is
@@ -770,7 +815,7 @@ class PadService {
       }));
   }
 
-  async restoreTrashPad(userId: string | null, isAdminUser: boolean, padId: number) {
+  private requireTrashedPad(userId: string | null, isAdminUser: boolean, padId: number) {
     const meta = this.store.findTrashPadMetaById(padId);
     if (!meta) throw NotFoundError('Pad not found');
     if (!this.canManagePad(userId, isAdminUser, meta)) {
@@ -779,6 +824,11 @@ class PadService {
     if (meta.deletedAt == null) {
       throw new AppError('Pad is not in the trash', 409, 'not-in-trash');
     }
+    return meta;
+  }
+
+  async restoreTrashPad(userId: string | null, isAdminUser: boolean, padId: number) {
+    this.requireTrashedPad(userId, isAdminUser, padId);
     if (this.store.countPads() >= MAX_PADS) {
       throw BadRequestError(`Maximum ${MAX_PADS} pads reached`);
     }
@@ -795,31 +845,34 @@ class PadService {
    * a crash between DB and disk leaves harmless orphan files rather than
    * orphan DB rows pointing at missing data.
    */
-  private async purgePadPhysically(padId: number): Promise<number> {
-    const filesToDelete = this.store.findFilesByPadId(padId);
-    if (filesToDelete.length > 0) {
-      this.store.removeFilesMany(filesToDelete.map((f) => f.id));
-    }
+  private async purgePadPhysically(
+    padId: number
+  ): Promise<{ purged: boolean; deletedFiles: number }> {
+    clearTimeout(this.titleTimers.get(padId));
+    this.titleTimers.delete(padId);
+    const { purged, files: filesToDelete } = this.store.purgeTrashedPad(padId);
+    if (!purged) return { purged: false, deletedFiles: 0 };
     for (const file of filesToDelete) {
       this.broadcast.toPad(padId, { type: 'file-deleted', padId, fileId: file.id });
     }
-    this.store.removePad(padId);
+    this.announcedTitles.delete(padId);
+    this.lastTitleHeads.delete(padId);
     await Promise.all(
-      filesToDelete.map((file) => safeUnlink(path.join(this.store.FILES_DIR, file.filename)))
+      filesToDelete.map((file) => {
+        try {
+          return safeUnlink(resolveSafeFilePath(this.store.FILES_DIR, file.filename));
+        } catch {
+          return Promise.resolve();
+        }
+      })
     );
-    return filesToDelete.length;
+    return { purged: true, deletedFiles: filesToDelete.length };
   }
 
   async purgeTrashPad(userId: string | null, isAdminUser: boolean, padId: number) {
-    const meta = this.store.findTrashPadMetaById(padId);
-    if (!meta) throw NotFoundError('Pad not found');
-    if (!this.canManagePad(userId, isAdminUser, meta)) {
-      throw ForbiddenError('Access denied');
-    }
-    if (meta.deletedAt == null) {
-      throw new AppError('Pad is not in the trash', 409, 'not-in-trash');
-    }
-    const deletedFiles = await this.purgePadPhysically(padId);
+    const meta = this.requireTrashedPad(userId, isAdminUser, padId);
+    const { purged, deletedFiles } = await this.purgePadPhysically(padId);
+    if (!purged) throw new AppError('Pad is not in the trash', 409, 'not-in-trash');
     this.broadcastPadEvent(meta, { type: 'pad-deleted', padId });
     return { ok: true, deletedFiles };
   }
@@ -831,25 +884,37 @@ class PadService {
    */
   async purgeExpiredTrash(ttlMs: number): Promise<number> {
     const expired = this.store.findExpiredTrash(ttlMs);
+    let purgedCount = 0;
     for (const { id } of expired) {
       try {
-        await this.purgePadPhysically(id);
-        logger.info({ padId: id }, 'Trash TTL: purged expired pad');
+        const res = await this.purgePadPhysically(id);
+        if (res.purged) {
+          purgedCount++;
+          logger.info({ padId: id }, 'Trash TTL: purged expired pad');
+        }
       } catch (err) {
         // One bad pad must not stop the sweep; it retries next interval.
         logger.warn({ err, padId: id }, 'Trash TTL purge failed');
       }
     }
-    return expired.length;
+    return purgedCount;
   }
 
-  async unlockPad(padId: number, password: string) {
+  async unlockPad(userId: string | null, padId: number, password: string) {
     const pad = this.store.findPadById(padId);
     if (!pad) throw NotFoundError('Pad not found');
+    if (!this.canAccessPad(userId, pad)) throw ForbiddenError('Access denied');
     if (!pad.password) return { ok: true, token: null };
 
     const isValid = await verifyPassword(password, pad.password);
     if (!isValid) throw ForbiddenError('Wrong password');
+
+    // Re-check after async scrypt: password changes / trashing / grant revokes
+    // in the interim must prevent issuing an unlock token from stale state.
+    const latest = this.store.findPadById(padId);
+    if (!latest) throw NotFoundError('Pad not found');
+    if (!this.canAccessPad(userId, latest)) throw ForbiddenError('Access denied');
+    if (latest.password !== pad.password) throw ForbiddenError('Wrong password');
 
     const token = this.createUnlockToken(padId);
     return { ok: true, token };

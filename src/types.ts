@@ -115,17 +115,6 @@ export interface AccessGrant {
   grantedAt: number;
 }
 
-// ── Store (JSON persistence) ────────────────────────────────────────
-
-export interface StoreState {
-  pads: Pad[];
-  files: FileInfo[];
-  users: User[];
-  inviteTokens: Invitation[];
-  accessGrants: AccessGrant[];
-  revokedTokens: Record<string, number>;
-}
-
 // ── WebSocket messages ──────────────────────────────────────────────
 
 export interface WsTextUpdate {
@@ -281,7 +270,13 @@ export interface CoMarkWebSocket extends WebSocket {
   // Unlock token presented at connect time for password-protected pads.
   // Re-validated on every patch so expiry / password-change revokes writes.
   unlockToken: string | null;
-  // Per-connection patch rate-limit state (fixed window). See ws/index.ts.
+  // Client IP key for cross-connection rate limiting in handlers.ts
+  clientIp?: string;
+  // Validated pad-room admission flag
+  isAuthenticated?: boolean;
+  // Per-connection general frame rate-limit state
+  frameWindowStart?: number;
+  frameCount?: number;
   patchWindowStart: number;
   patchCount: number;
   // Timestamp of the last relayed presence frame — throttles presence
@@ -289,51 +284,14 @@ export interface CoMarkWebSocket extends WebSocket {
   lastPresenceSent: number;
 }
 
-// ── Config ──────────────────────────────────────────────────────────
-
-export interface AppConfig {
-  PORT: number;
-  DATA_DIR: string;
-  FILES_DIR: string;
-  STORE_FILE: string;
-  SQLITE_FILE: string;
-  MAX_FILE_BYTES: number;
-  JSON_BODY_LIMIT: number;
-  HEARTBEAT_INTERVAL_MS: number;
-  UNLOCK_TOKEN_TTL_MS: number;
-  MAX_PADS: number;
-  FILE_TTL_HOURS: number;
-  FILE_TTL_CHECK_INTERVAL_MS: number;
-  CONVERT_MAX_BYTES: number;
-  CONVERT_TIMEOUT_MS: number;
-  MAX_PASSWORD_LENGTH: number;
-  ADMIN_TOKEN: string | null;
-  MAX_WS_CONNECTIONS: number;
-  MAX_WS_CONNECTIONS_PER_IP: number;
-  WS_PATCH_WINDOW_MS: number;
-  MAX_WS_PATCHES_PER_WINDOW: number;
-  FTS_SYNC_DEBOUNCE_MS: number;
-  TRASH_TTL_DAYS: number;
-  REVISION_SNAPSHOT_INTERVAL_MS: number;
-  REVISION_MAX_VERSION_GAP: number;
-  MAX_REVISIONS_PER_PAD: number;
-  CONVERTIBLE_EXTS: string[];
-  CONVERT_FEATURES: Record<string, boolean>;
-  isProduction: boolean;
-  SESSION_SECRET: string;
-  SESSION_TOKEN_TTL_DAYS: number;
-  PUBLIC_ORIGIN: string;
-  cookieFlags: string;
-  WRITE_ACCESS_MODE: 'open' | 'gated';
-  WRITE_PASSPHRASES: string[];
-  WRITE_GRANT_TTL_DAYS: number;
-  WRITE_GRANT_RENEW_THRESHOLD_DAYS: number;
+export interface UnlockTokenEntry {
+  padId: number;
+  expires: number;
 }
 
 // ── Data Store interface ────────────────────────────────────────────
 
 export interface DataStore {
-  rawStore: IJSONStore;
   FILES_DIR: string;
 
   // Pad
@@ -341,19 +299,18 @@ export interface DataStore {
   // Metadata only — omits `text` but carries the real `textVersion`, for
   // listing, lock checks and permission/version decisions.
   findPadMetaById(id: number): Pad | undefined;
-  findAllPads(): Pad[];
   findAllPadMeta(): Pad[];
   // Same rows plus `head` (the start of each body), for deriving titles.
   // The head is content: reveal it only under the locked-pad rule.
   findAllPadMetaWithHead(): Pad[];
   countPads(): number;
-  padExists(id: number): boolean;
   createPad(pad: Partial<Pad> & { ownerUserId?: string | null; creatorCode?: string | null }): Pad;
   updatePadText(id: number, text: string): Pad | null;
   // Set the explicit title; null clears it. Keeps the search index in step.
   updatePadTitle(id: number, title: string | null): Pad | null;
-  updatePadPassword(id: number, hash: string | null): Pad | null;
+  updatePadPassword(id: number, hash: string | null, expectedHash?: string | null): Pad | null;
   removePad(id: number): void;
+  purgeTrashedPad(id: number): { purged: boolean; files: Array<{ id: string; filename: string }> };
 
   // Soft delete / trash (revision-history-and-trash.md §5.3)
   softDeletePad(id: number, deletedAt: number): boolean;
@@ -371,15 +328,10 @@ export interface DataStore {
   ): PadRevision;
   listRevisions(padId: number): PadRevisionMeta[];
   findRevision(padId: number, revisionId: number): PadRevision | undefined;
-  countRevisions(padId: number): number;
 
   // File
   findFileById(id: string): FileInfo | undefined;
-  findAllFiles(): FileInfo[];
-  // Targeted lookups. `findAllFiles()` materializes EVERY row (and every pad
-  // event makes every client re-pull the list), so anything that only needs
-  // one pad's — or a known set of pads' — attachments goes through these and
-  // the idx_files_pad_id index instead.
+  // Targeted lookups. Reading every file row materializes all rows unnecessarily.
   findFilesByPadId(padId: number): FileInfo[];
   findFilesByPadIds(padIds: number[]): FileInfo[];
   // Legacy rows with no pad attribution; kept for the null-padId visibility
@@ -388,9 +340,7 @@ export interface DataStore {
   createFile(info: FileInfo): FileInfo;
   sumFileBytes(ownerUserId?: string | null): number;
   removeFile(id: string): void;
-  removeFilesByPadId(padId: number): void;
   removeFilesMany(ids: string[]): void;
-  removeExpiredFiles(ttlMs: number): FileInfo[];
 
   // User
   userExists(code: string): boolean;
@@ -411,6 +361,7 @@ export interface DataStore {
   findInvitationByToken(token: string): Invitation | undefined;
   removeInvitation(token: string): { ok: boolean; revokedGrants: number } | false;
   hasAccessGrant(grantor: string | null, grantee: string | null): boolean;
+  listGrantorCodesByGrantee(grantee: string): Set<string>;
   addAccessGrant(grant: AccessGrant): void;
   listInvitationsByCreator(code: string | null): Invitation[];
   listGrantsByGrantee(code: string | null): AccessGrant[];
@@ -420,42 +371,24 @@ export interface DataStore {
   // filter, not before it.
   searchPads(matchQuery: string, padIds: number[], shortTokens?: string[]): SearchRow[];
   searchPadsLike(tokens: string[], padIds: number[]): SearchRow[];
-  getPadSearchContent(padId: number): string;
-  likeSnippet(content: string, tokens: string[]): string;
-  searchSnippet(matchQuery: string, padId?: number): string;
-
-  // Persistence
-  save(): void;
-  flush(): Promise<void>;
-  flushSync(): void;
 }
 
-/** One full-text search hit: pad id, a leading excerpt of the body, and the pad owner. */
+/** One full-text search hit: pad id, a leading excerpt of the body, and highlighted snippet. */
 export interface SearchRow {
   id: number;
   content: string;
-  ownerUserId: string | null;
-}
-
-// ── JSON Store ──────────────────────────────────────────────────────
-
-export interface IJSONStore {
-  dataDir: string;
-  data: StoreState | null;
-  dirty: boolean;
-  saveTimer: ReturnType<typeof setTimeout> | null;
-  writeLock: boolean;
-  load(): Promise<void>;
-  getStore(): StoreState;
-  save(): void;
-  flush(): Promise<void>;
-  flushSync(): void;
+  snippet: string;
 }
 
 // ── Broadcast ───────────────────────────────────────────────────────
 
 export interface Broadcast {
-  toPad(padId: number, data: WsMessage, excludeWsId?: string | null): void;
+  toPad(
+    padId: number,
+    data: WsMessage,
+    excludeWsId?: string | null,
+    filter?: (ws: CoMarkWebSocket) => boolean
+  ): void;
   toAll(data: WsMessage, filter?: (ws: CoMarkWebSocket) => boolean): void;
 }
 
@@ -466,10 +399,8 @@ import type PadService = require('./services/padService');
 import type FileService = require('./services/fileService');
 import type InviteService = require('./services/inviteService');
 import type ConvertService = require('./services/convertService');
-import type VersionServiceInstance = require('./services/versionService');
-import type WriteAccessServiceInstance = require('./services/writeAccessService');
-type VersionService = VersionServiceInstance;
-type WriteAccessService = WriteAccessServiceInstance;
+import type VersionService = require('./services/versionService');
+import type WriteAccessService = require('./services/writeAccessService');
 
 export interface Services {
   // Unified data-access facade — the only object route handlers and services
@@ -489,13 +420,4 @@ export interface Services {
 export interface UnlockTokenEntry {
   padId: number;
   expires: number;
-}
-
-// ── Convert capabilities ────────────────────────────────────────────
-
-export interface ConvertCapabilities {
-  extensions: string[];
-  maxBytes: number;
-  timeoutMs: number;
-  features: Record<string, boolean>;
 }

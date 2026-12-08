@@ -1,6 +1,6 @@
 import { state, $, showToast, getPadToken, setPadToken, findPad, getFilesForPad, dropPadState } from './core.js';
 import { fetchState, fetchPadContent, createPadApi, deletePadApi, renamePadApi } from './server.js';
-import { renderFilesList, updateTextStats } from './files.js';
+import { renderFilesList, updateTextStats, resetFileSearch } from './files.js';
 import { connectWS } from './ws.js';
 import { showUnlockModal, showConfirmModal } from './modals.js';
 import { syncHashForPad } from './router.js';
@@ -9,6 +9,7 @@ import { openModal, closeModal, withPending } from './modal-manager.js';
 import { isReadOnly } from './write-access.js';
 
 const PAGE_TITLE = document.title;
+let switchGeneration = 0;
 
 // Keep this in step with src/utils/padTitle.ts.
 function derivePadTitle(text) {
@@ -26,6 +27,10 @@ function derivePadTitle(text) {
   return null;
 }
 
+function syncDocumentTitle(title) {
+  document.title = title ? `${title} · ${PAGE_TITLE}` : PAGE_TITLE;
+}
+
 function writeTabLabel(btn, pad, title) {
   btn.textContent = title || pad.id;
   btn.title = `${title || `手记 ${pad.id}`}${pad.hasPassword ? '（已上锁）' : ''}`;
@@ -39,7 +44,7 @@ export function updateCurrentPadTitle(text, padId = state.currentPadId) {
   pad.title = title;
   const btn = $(`[data-testid="pad-tab-${padId}"]`);
   if (btn) writeTabLabel(btn, pad, title);
-  document.title = title ? `${title} · ${PAGE_TITLE}` : PAGE_TITLE;
+  syncDocumentTitle(title);
 }
 
 function showRenameModal(padId) {
@@ -76,7 +81,7 @@ function showRenameModal(padId) {
 
 export function renderPadTabs() {
   const container = $('#pad-tabs');
-  container.innerHTML = '';
+  container.replaceChildren();
 
   function addPadBtn(pad) {
     const btn = document.createElement('button');
@@ -105,20 +110,19 @@ export function renderPadTabs() {
         showPadContextMenu(pad.id, rect.left, rect.bottom);
       }, 600);
     }, { passive: true });
-    btn.addEventListener('touchend', () => {
+    btn.addEventListener('touchend', (e) => {
       clearTimeout(longPressTimer);
       if (state.longPressed) {
+        if (e.cancelable) e.preventDefault();
         setTimeout(() => { state.longPressed = false; }, 400);
       }
     });
-    btn.addEventListener('touchmove', () => {
+    const cancelLongPress = () => {
       clearTimeout(longPressTimer);
       state.longPressed = false;
-    });
-    btn.addEventListener('touchcancel', () => {
-      clearTimeout(longPressTimer);
-      state.longPressed = false;
-    });
+    };
+    btn.addEventListener('touchmove', cancelLongPress, { passive: true });
+    btn.addEventListener('touchcancel', cancelLongPress);
     container.appendChild(btn);
   }
 
@@ -127,32 +131,62 @@ export function renderPadTabs() {
   }
 
   const active = findPad(state.currentPadId);
-  document.title = active?.title ? `${active.title} · ${PAGE_TITLE}` : PAGE_TITLE;
+  syncDocumentTitle(active?.title);
 
   // Add [+] button
   const addBtn = document.createElement('button');
   addBtn.className = 'pad-add-btn';
   addBtn.dataset.testid = 'new-pad';
-  addBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>';
   addBtn.title = '新建手记';
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('width', '16');
+  svg.setAttribute('height', '16');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  const vLine = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+  vLine.setAttribute('x1', '12');
+  vLine.setAttribute('y1', '5');
+  vLine.setAttribute('x2', '12');
+  vLine.setAttribute('y2', '19');
+  const hLine = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+  hLine.setAttribute('x1', '5');
+  hLine.setAttribute('y1', '12');
+  hLine.setAttribute('x2', '19');
+  hLine.setAttribute('y2', '12');
+  svg.append(vLine, hLine);
+  addBtn.appendChild(svg);
   addBtn.addEventListener('click', createPad);
   container.appendChild(addBtn);
 }
 
-export async function switchPad(padId) {
-  if (padId === state.currentPadId) return;
+export async function switchPad(padId, { force = false } = {}) {
+  if (!force && padId === state.currentPadId) return;
+  const myGen = ++switchGeneration;
+  const prevPadId = state.currentPadId;
   $('#text-input').blur();
-  // Persist the OLD pad's in-flight op / pending edits into its offline queue
-  // BEFORE touching shared connection state, so they can't be lost or leak
-  // into the new pad (P1 #3). The per-pad sync map keeps the old pad's shadow
-  // isolated, so returning to it later resumes cleanly.
-  if (state.sendTimeout) {
+  const {
+    sendTextNow,
+    requeueInflight,
+    cancelPendingImagePastes,
+    cancelComposition,
+    setEditorText,
+  } = await import('./text-sync.js');
+  if (myGen !== switchGeneration) return;
+  cancelComposition();
+  if (prevPadId != null && prevPadId !== padId && findPad(prevPadId)) {
+    if (state.sendTimeout) {
+      clearTimeout(state.sendTimeout);
+      state.sendTimeout = null;
+      await sendTextNow(prevPadId);
+      if (myGen !== switchGeneration) return;
+    }
+    requeueInflight(prevPadId);
+  } else if (state.sendTimeout) {
     clearTimeout(state.sendTimeout);
-    const { sendTextNow } = await import('./text-sync.js');
-    await sendTextNow(state.currentPadId);
+    state.sendTimeout = null;
   }
-  const { requeueInflight, cancelPendingImagePastes, setEditorText } = await import('./text-sync.js');
-  requeueInflight(state.currentPadId);
   cancelPendingImagePastes();
 
   state.currentPadId = padId;
@@ -161,12 +195,12 @@ export async function switchPad(padId) {
 
   renderPadTabs();
   updateLockButton();
+  resetFileSearch();
   renderFilesList(getFilesForPad(padId));
 
   await loadPadContent();
+  if (myGen !== switchGeneration || state.currentPadId !== padId) return;
   connectWS();
-  // URL reflects the pad (R7): pushes a history entry on user-initiated
-  // switches; the back/forward-driven path is a no-op here (hash matches).
   syncHashForPad(padId);
 }
 
@@ -205,6 +239,36 @@ export async function refreshPads() {
   }
 }
 
+export function selectInitialPad() {
+  if (state.currentPadId == null || !state.pads.some((p) => p.id === state.currentPadId)) {
+    state.currentPadId = state.pads[0]?.id ?? null;
+    renderFilesList(getFilesForPad(state.currentPadId));
+    renderPadTabs();
+    updateLockButton();
+  }
+}
+
+export async function handleUnavailablePad(unavailablePadId) {
+  await refreshPads();
+  const nextPad = state.pads.find((p) => p.id !== unavailablePadId);
+  if (nextPad) {
+    await switchPad(nextPad.id, { force: true });
+    return;
+  }
+  if (state.currentPadId === unavailablePadId || !findPad(state.currentPadId)) {
+    const { cancelPendingImagePastes, cancelComposition, setEditorText } = await import('./text-sync.js');
+    cancelComposition();
+    cancelPendingImagePastes();
+    setEditorText($('#text-input'), '');
+    updateTextStats();
+    state.currentPadId = null;
+    renderFilesList([]);
+    renderPadTabs();
+    updateLockButton();
+    history.replaceState(null, '', location.pathname + location.search);
+  }
+}
+
 function showPadsRetry() {
   const container = $('#pad-tabs');
   if (!container || container.querySelector('.pad-retry-btn')) return;
@@ -228,6 +292,7 @@ function showPadsRetry() {
 
 export async function loadPadContent() {
   const padId = state.currentPadId;
+  if (padId == null || !findPad(padId)) return;
   try {
     const res = await fetchPadContent(padId);
     if (padId !== state.currentPadId) return;
@@ -298,10 +363,19 @@ function showPadContextMenu(padId, x, y) {
   closePadContextMenu();
   contextMenuEl = document.createElement('div');
   contextMenuEl.className = 'pad-context-menu';
-  contextMenuEl.innerHTML = `
-    <button type="button" class="pad-context-item" data-action="rename">重命名</button>
-    <button type="button" class="pad-context-item" data-action="history">历史版本</button>
-    <button type="button" class="pad-context-item pad-context-danger" data-action="trash">移到回收站</button>`;
+  const menuItems = [
+    { action: 'rename', label: '重命名', danger: false },
+    { action: 'history', label: '历史版本', danger: false },
+    { action: 'trash', label: '移到回收站', danger: true },
+  ];
+  for (const entry of menuItems) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = entry.danger ? 'pad-context-item pad-context-danger' : 'pad-context-item';
+    btn.dataset.action = entry.action;
+    btn.textContent = entry.label;
+    contextMenuEl.appendChild(btn);
+  }
   document.body.appendChild(contextMenuEl);
   // Keep the menu inside the viewport.
   const menuRect = contextMenuEl.getBoundingClientRect();

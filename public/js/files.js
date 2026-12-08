@@ -1,28 +1,64 @@
 import {
-  state, $, showToast, getPadToken, padAuthHeaders, upsertLocalFile, removeLocalFile,
-  formatSize, timeAgo, fileIcon, isConvertible, MAX_FILE_SIZE,
+  state, $, showToast, getPadToken, findPad, padAuthHeaders, upsertLocalFile, removeLocalFile,
+  formatSize, timeAgo, fileIcon, canConvert, downloadBlob, MAX_FILE_SIZE,
 } from './core.js';
 import { deleteFileApi, convertFileApi, uploadWithProgress } from './server.js';
-import { openModal, closeModal } from './modal-manager.js';
+import { openModal, closeModal, withPending } from './modal-manager.js';
+import { isReadOnly } from './write-access.js';
 
 // --- Text Stats (Memos / SiYuan style) ---
 
 const textarea = () => $('#text-input');
 
-// CJK counted per character, Latin counted per word — the convention used by
-// Memos / SiYuan / VSCode, so "字数" matches what a Chinese writer expects
-// for a mixed-language document. Reading speed is weighted separately
-// (400 字/min CJK vs 200 wpm Latin) so the estimate stays sane per language.
-const CJK_RE = /[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g;
-const LATIN_RE = /[A-Za-z0-9_'-]+/g;
+function isCjkCode(code) {
+  return (
+    (code >= 0x4e00 && code <= 0x9fff) ||
+    (code >= 0x3400 && code <= 0x4dbf) ||
+    (code >= 0x3040 && code <= 0x30ff) ||
+    (code >= 0xac00 && code <= 0xd7af)
+  );
+}
 
-function countText(text) {
-  const cjk = (text.match(CJK_RE) || []).length;
-  const latin = (text.match(LATIN_RE) || []).length;
+function isLatinWordCode(code) {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    code === 95 ||
+    code === 39 ||
+    code === 45
+  );
+}
+
+// Single-pass charCode scan matching CJK chars + Latin words without regex allocations.
+function countText(text, from = 0, to = text.length) {
+  let cjk = 0;
+  let latin = 0;
+  let inLatin = false;
+  for (let i = from; i < to; i++) {
+    const code = text.charCodeAt(i);
+    if (isLatinWordCode(code)) {
+      if (!inLatin) {
+        latin++;
+        inLatin = true;
+      }
+    } else {
+      inLatin = false;
+      if (isCjkCode(code)) cjk++;
+    }
+  }
   return {
     words: cjk + latin,
     minutes: Math.round(cjk / 400 + latin / 200),
   };
+}
+
+function countLines(text) {
+  if (!text) return 1;
+  let lines = 1;
+  let pos = -1;
+  while ((pos = text.indexOf('\n', pos + 1)) !== -1) lines++;
+  return lines;
 }
 
 export function updateTextStats() {
@@ -31,7 +67,7 @@ export function updateTextStats() {
   const ta = textarea();
   const text = ta.value;
   const { words, minutes } = countText(text);
-  const lines = text ? text.split('\n').length : 1;
+  const lines = countLines(text);
 
   let out = words
     ? `${words.toLocaleString()} 字 · ${lines.toLocaleString()} 行 · 约 ${Math.max(1, minutes)} 分钟`
@@ -41,7 +77,7 @@ export function updateTextStats() {
   const start = ta.selectionStart;
   const end = ta.selectionEnd;
   if (end > start) {
-    const sel = countText(text.slice(start, end)).words;
+    const sel = countText(text, start, end).words;
     out = `选中 ${sel.toLocaleString()} 字 / 共 ${out}`;
   }
   stats.textContent = out;
@@ -65,14 +101,21 @@ const CONVERT_CHECK = '<polyline points="20 6 9 17 4 12"/>';
 const DOWNLOAD_SVG = '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>';
 const DELETE_SVG = '<polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>';
 
+const SVG_CACHE = new Map();
+
 function svgIcon(markup, className, strokeWidth = '2') {
-  const parsed = new DOMParser().parseFromString(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${strokeWidth}">${markup}</svg>`,
-    'image/svg+xml',
-  );
-  const svg = document.importNode(parsed.documentElement, true);
-  if (className) svg.setAttribute('class', className);
-  return svg;
+  const key = `${markup}|${className || ''}|${strokeWidth}`;
+  let template = SVG_CACHE.get(key);
+  if (!template) {
+    const parsed = new DOMParser().parseFromString(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${strokeWidth}">${markup}</svg>`,
+      'image/svg+xml',
+    );
+    template = document.importNode(parsed.documentElement, true);
+    if (className) template.setAttribute('class', className);
+    SVG_CACHE.set(key, template);
+  }
+  return template.cloneNode(true);
 }
 
 function fileActionButton(kind, title, icons) {
@@ -131,75 +174,52 @@ function createFileElement(file) {
   el.dataset.createdAt = String(file.createdAt || Date.now());
 
   const sizeLabel = formatSize(file.size);
-  const showConvert = isConvertible(file.originalName) && file.size <= state.convertCapabilities.maxBytes;
+  const showConvert = canConvert(file);
   const isMd = (file.originalName || '').toLowerCase().endsWith('.md');
   el.append(fileIconNode(file.originalName), fileInfoNode(file, sizeLabel, isMd), fileActionsNode(showConvert));
+  return el;
+}
 
-  el.querySelector('.download').addEventListener('click', async () => {
-    // Fetch with header so the unlock token never appears in the URL / logs.
-    try {
-      const res = await fetch(`/api/files/${file.id}`, {
-        headers: padAuthHeaders(file.padId || state.currentPadId),
-      });
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.error || `HTTP ${res.status}`);
-      }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = file.originalName;
-      a.style.display = 'none';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 10000);
-    } catch (e) {
-      showToast(e.message || '下载失败');
-    }
-  });
+async function handleFileListClick(e) {
+  const target = e.target;
+  if (!(target instanceof Element)) return;
+  const item = target.closest('.file-item');
+  if (!item) return;
+  const file = state.allFiles.find((f) => f.id === item.dataset.id);
+  if (!file) return;
 
-  const previewName = el.querySelector('.file-name.is-previewable');
-  if (previewName) {
-    previewName.addEventListener('click', async () => {
-      // Preview lives in preview.js — importing it from ws.js yielded
-      // `undefined` and made the click handler throw, which silently disabled
-      // Markdown preview entirely.
-      const { openMarkdownPreview } = await import('./preview.js');
-      openMarkdownPreview(file);
-    });
-  }
-
-  const convertBtn = el.querySelector('.convert');
-  if (convertBtn) {
-    convertBtn.addEventListener('click', async () => {
-      convertBtn.disabled = true;
-      convertBtn.classList.add('loading');
-      convertBtn.title = '正在转换';
+  const downloadBtn = target.closest('.download');
+  if (downloadBtn) {
+    await withPending(downloadBtn, async () => {
       try {
-        const data = await convertFileApi(file.id, file.padId);
-        removeLocalFile(file.id);
-        upsertLocalFile(data);
-        if ((file.padId || state.currentPadId) === state.currentPadId) {
-          removeFileFromList(file.id);
-          addFileToList(data, true);
-          updateFilesEmpty();
+        const res = await fetch(`/api/files/${encodeURIComponent(file.id)}`, {
+          headers: padAuthHeaders(file.padId || state.currentPadId),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error(data.error || `HTTP ${res.status}`);
         }
-        showToast(`已转换 ${data.originalName}`);
-        convertBtn.classList.remove('loading');
-        convertBtn.classList.add('success');
-        convertBtn.title = '已经转换过';
-      } catch (e) {
-        showToast(e.message);
-        convertBtn.classList.remove('loading');
-        convertBtn.disabled = false;
-        convertBtn.title = '转为 Markdown';
+        downloadBlob(await res.blob(), file.originalName);
+      } catch (err) {
+        showToast(err.message || '下载失败');
       }
     });
+    return;
   }
 
-  el.querySelector('.delete').addEventListener('click', async () => {
+  if (target.closest('.file-name.is-previewable')) {
+    const { openMarkdownPreview } = await import('./preview.js');
+    openMarkdownPreview(file);
+    return;
+  }
+
+  const convertBtn = target.closest('.convert');
+  if (convertBtn) {
+    convertFileWithUi(file, file.padId, convertBtn);
+    return;
+  }
+
+  if (target.closest('.delete')) {
     const { showConfirmModal } = await import('./modals.js');
     showConfirmModal(
       '删除这个文件？',
@@ -210,14 +230,12 @@ function createFileElement(file) {
           await deleteFileApi(file.id, file.padId);
           removeLocalFile(file.id);
           removeFileFromList(file.id);
-        } catch (e) {
-          showToast(e.message, 'error');
+        } catch (err) {
+          showToast(err.message, 'error');
         }
       }
     );
-  });
-
-  return el;
+  }
 }
 
 // --- File List Management ---
@@ -232,6 +250,7 @@ export function addFileToList(file, prepend = false) {
   const el = createFileElement(file);
   if (prepend) list.prepend(el);
   else list.appendChild(el);
+  applyFileSearchFilter();
 }
 
 export function removeFileFromList(fileId) {
@@ -251,9 +270,16 @@ export function removeFileFromList(fileId) {
 
 export function renderFilesList(files) {
   const list = $('#files-list');
-  list.innerHTML = '';
-  files.forEach((file) => addFileToList(file));
+  const frag = document.createDocumentFragment();
+  const seen = new Set();
+  for (const file of files) {
+    if (seen.has(file.id)) continue;
+    seen.add(file.id);
+    frag.appendChild(createFileElement(file));
+  }
+  list.replaceChildren(frag);
   updateFilesEmpty();
+  applyFileSearchFilter();
 }
 
 export function updateFilesEmpty() {
@@ -269,14 +295,26 @@ export function updateFilesEmpty() {
 
 // --- File Search ---
 
-export function initFileSearch() {
-  $('#file-search').addEventListener('input', (e) => {
-    const query = e.target.value.toLowerCase().trim();
-    document.querySelectorAll('#files-list .file-item').forEach((el) => {
-      const name = (el.querySelector('.file-name')?.textContent || '').toLowerCase();
-      el.style.display = (!query || name.includes(query)) ? '' : 'none';
-    });
+function applyFileSearchFilter() {
+  const input = $('#file-search');
+  if (!input) return;
+  const query = input.value.toLowerCase().trim();
+  document.querySelectorAll('#files-list .file-item').forEach((el) => {
+    const name = (el.querySelector('.file-name')?.textContent || '').toLowerCase();
+    el.style.display = (!query || name.includes(query)) ? '' : 'none';
   });
+}
+
+export function resetFileSearch() {
+  const input = $('#file-search');
+  if (input) input.value = '';
+  const searchBar = $('#file-search-bar');
+  if (searchBar) delete searchBar.dataset.manualOpen;
+  applyFileSearchFilter();
+}
+
+export function initFileSearch() {
+  $('#file-search').addEventListener('input', applyFileSearchFilter);
 }
 
 // --- Time Label Updater ---
@@ -360,6 +398,8 @@ function collectClipboardFiles(clipboardData) {
 }
 
 export function initFileUpload() {
+  const filesList = $('#files-list');
+  if (filesList) filesList.addEventListener('click', handleFileListClick);
   const fileInput = $('#file-input');
   const dropOverlay = $('#drop-overlay');
   let dragCounter = 0;
@@ -372,6 +412,10 @@ export function initFileUpload() {
     return Array.from(types).includes('Files');
   }
 
+  function canUploadToCurrentPad() {
+    return !isReadOnly() && state.currentPadId != null && !!findPad(state.currentPadId);
+  }
+
   fileInput.addEventListener('change', (e) => {
     const files = Array.from(e.target.files);
     if (files.length > 0) showUploadConfirm(files);
@@ -379,7 +423,7 @@ export function initFileUpload() {
   });
 
   document.addEventListener('dragenter', (e) => {
-    if (!hasDraggedFiles(e)) return;
+    if (!hasDraggedFiles(e) || !canUploadToCurrentPad()) return;
     e.preventDefault();
     dragCounter++;
     dropOverlay.classList.add('visible');
@@ -396,7 +440,7 @@ export function initFileUpload() {
   });
 
   document.addEventListener('dragover', (e) => {
-    if (!hasDraggedFiles(e)) return;
+    if (!hasDraggedFiles(e) || !canUploadToCurrentPad()) return;
     e.preventDefault();
   });
 
@@ -405,43 +449,39 @@ export function initFileUpload() {
     e.preventDefault();
     dragCounter = 0;
     dropOverlay.classList.remove('visible');
+    if (!canUploadToCurrentPad()) {
+      showToast(isReadOnly() ? '只读模式下无法上传文件' : '请先创建或选择一份手记', 'error');
+      return;
+    }
     const files = Array.from(e.dataTransfer.files);
     if (files.length > 0) showUploadConfirm(files);
   });
 
-  // Paste-to-upload: press Ctrl+V / Cmd+V anywhere on the page to upload a file
-  // copied from the OS file manager. We key off the clipboard *content* (does it
-  // hold files?) rather than mouse position — the common flow is Cmd+Tab back to
-  // the browser then paste, where no pointerenter fires, so a hover requirement
-  // silently breaks it. clipboardData.files is empty when only text is on the
-  // clipboard, so this never disturbs pasting text into the notepad.
-  //
-  // The editor handles its image paste before the event bubbles here.
   document.addEventListener('paste', (e) => {
     if (e.defaultPrevented) return;
     const files = collectClipboardFiles(e.clipboardData);
     if (files.length === 0) return;
 
     e.preventDefault();
+    if (!canUploadToCurrentPad()) {
+      showToast(isReadOnly() ? '只读模式下无法上传文件' : '请先创建或选择一份手记', 'error');
+      return;
+    }
     showUploadConfirm(files);
   });
 }
 
 function uploadConfirmItem(file) {
   const isLarge = file.size > MAX_FILE_SIZE;
-  const canCv = isConvertible(file.name) && file.size <= state.convertCapabilities.maxBytes;
   const item = document.createElement('div');
   item.className = 'upload-confirm-item';
   if (isLarge) item.style.opacity = '0.5';
-  const icon = document.createElement('div');
-  icon.className = 'file-icon';
-  icon.textContent = fileIcon(file.name);
   const name = document.createElement('span');
   name.className = 'upload-confirm-name';
   name.title = file.name;
   name.textContent = file.name;
-  item.append(icon, name);
-  if (canCv && !isLarge) item.append(uploadBadge('可转 Markdown', ''));
+  item.append(fileIconNode(file.name), name);
+  if (canConvert(file) && !isLarge) item.append(uploadBadge('可转 Markdown', ''));
   if (isLarge) item.append(uploadBadge('太大了', ' warn'));
   return item;
 }
@@ -456,6 +496,15 @@ function uploadBadge(text, extraClass) {
 // --- Upload Confirm Modal ---
 
 function showUploadConfirm(files) {
+  const targetPadId = state.currentPadId;
+  if (isReadOnly()) {
+    showToast('只读模式下无法上传文件', 'error');
+    return;
+  }
+  if (targetPadId == null || !findPad(targetPadId)) {
+    showToast('请先创建或选择一份手记', 'error');
+    return;
+  }
   const modal = $('#upload-confirm-modal');
   const list = $('#upload-confirm-list');
   list.replaceChildren();
@@ -468,7 +517,7 @@ function showUploadConfirm(files) {
 
   $('#upload-confirm-cancel').onclick = () => {
     closeModal(modal);
-    const queue = files.map((file) => ({ file, shouldConvert: false }));
+    const queue = files.map((file) => ({ file, shouldConvert: false, padId: targetPadId }));
     processUploadQueue(queue);
   };
 
@@ -476,7 +525,8 @@ function showUploadConfirm(files) {
     closeModal(modal);
     const queue = files.map((file) => ({
       file,
-      shouldConvert: isConvertible(file.name) && file.size <= state.convertCapabilities.maxBytes,
+      shouldConvert: canConvert(file),
+      padId: targetPadId,
     }));
     processUploadQueue(queue);
   };
@@ -501,13 +551,13 @@ async function processUploadQueue(queue) {
   async function worker() {
     while (idx < queue.length) {
       const i = idx++;
-      const { file, shouldConvert } = queue[i];
+      const { file, shouldConvert, padId } = queue[i];
       const ok = await uploadFile(file, shouldConvert, (filePercent) => {
         const overall = Math.round(((completed + filePercent / 100) / queue.length) * 100);
         progressFill.style.width = `${overall}%`;
         progressText.textContent = `正在上传 ${completed}/${queue.length}`;
-      });
-      if (!ok) failedUploads.push({ file, shouldConvert });
+      }, padId);
+      if (!ok) failedUploads.push({ file, shouldConvert, padId });
       completed++;
       progressFill.style.width = `${Math.round((completed / queue.length) * 100)}%`;
       progressText.textContent = completed < queue.length
@@ -532,48 +582,54 @@ async function processUploadQueue(queue) {
   setTimeout(() => { progress.hidden = true; }, 500);
 }
 
-async function uploadFile(file, shouldConvert = false, onProgress) {
+async function convertFileWithUi(file, padId, convertBtn, errorPrefix = '') {
+  if (convertBtn) {
+    convertBtn.disabled = true;
+    convertBtn.title = '正在转换';
+    convertBtn.classList.add('loading');
+  }
+  try {
+    const data = await convertFileApi(file.id, padId);
+    removeLocalFile(file.id);
+    upsertLocalFile(data);
+    if ((padId || state.currentPadId) === state.currentPadId) {
+      removeFileFromList(file.id);
+      addFileToList(data, true);
+      updateFilesEmpty();
+    }
+    showToast(`已转换 ${data.originalName}`);
+    if (convertBtn) {
+      convertBtn.classList.remove('loading');
+      convertBtn.classList.add('success');
+      convertBtn.title = '已经转换过';
+    }
+  } catch (e) {
+    showToast(`${errorPrefix}${e.message}`);
+    if (convertBtn) {
+      convertBtn.classList.remove('loading');
+      convertBtn.disabled = false;
+      convertBtn.title = '转为 Markdown';
+    }
+  }
+}
+
+async function uploadFile(file, shouldConvert = false, onProgress, padId = state.currentPadId) {
   if (file.size > MAX_FILE_SIZE) {
     showToast(`Skipped: ${file.name} (too large)`, 'error');
     return false;
   }
-
-  const padId = state.currentPadId;
+  if (padId == null) {
+    showToast('请先创建或选择一份手记', 'error');
+    return false;
+  }
 
   try {
     const uploadedFile = await uploadPadAttachment(file, padId, onProgress);
     showToast(`已上传 ${file.name}`, 'success');
 
-    if (shouldConvert && isConvertible(uploadedFile.originalName) && uploadedFile.size <= state.convertCapabilities.maxBytes) {
+    if (shouldConvert && canConvert(uploadedFile)) {
       const convertBtn = document.querySelector(`#files-list [data-id="${CSS.escape(uploadedFile.id)}"] .convert`);
-      if (convertBtn) {
-        convertBtn.disabled = true;
-        convertBtn.title = '正在转换';
-        convertBtn.classList.add('loading');
-      }
-      try {
-        const data = await convertFileApi(uploadedFile.id, padId);
-        removeLocalFile(uploadedFile.id);
-        upsertLocalFile(data);
-        if (padId === state.currentPadId) {
-          removeFileFromList(uploadedFile.id);
-          addFileToList(data, true);
-          updateFilesEmpty();
-        }
-        showToast(`已转换 ${data.originalName}`);
-        if (convertBtn) {
-          convertBtn.classList.remove('loading');
-          convertBtn.classList.add('success');
-          convertBtn.title = '已经转换过';
-        }
-      } catch (e) {
-        showToast(`转换失败：${e.message}`);
-        if (convertBtn) {
-          convertBtn.classList.remove('loading');
-          convertBtn.disabled = false;
-          convertBtn.title = '转为 Markdown';
-        }
-      }
+      await convertFileWithUi(uploadedFile, padId, convertBtn, '转换失败：');
     }
   } catch (e) {
     showToast(e.message, 'error');

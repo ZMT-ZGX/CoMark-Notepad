@@ -1,18 +1,16 @@
 'use strict';
 
 const express = require('express');
-const rateLimit = require('express-rate-limit');
-const { checkOrigin, requirePadUnlock } = require('../middlewares/security');
+const {
+  checkOrigin,
+  createRateLimiter,
+  requirePadUnlock,
+  extractPadTokens,
+} = require('../middlewares/security');
 const { isAdmin } = require('../middlewares/auth');
 const { requireWriteAccess } = require('../middlewares/writeAccess');
 
-const convertLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 20,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many convert attempts.' },
-});
+const convertLimiter = createRateLimiter(15 * 60 * 1000, 20, 'Too many convert attempts.');
 
 function createRouter(convertService: any, padService: any, writeAccessService: any) {
   const router = express.Router();
@@ -36,7 +34,13 @@ function createRouter(convertService: any, padService: any, writeAccessService: 
     convertPadUnlock,
     async (req: any, res: any, next: any) => {
       try {
-        const result = await convertService.convert(req.userId, isAdmin(req), req.params.fileId);
+        const result = await convertService.convert(
+          req.userId,
+          isAdmin(req),
+          req.params.fileId,
+          extractPadTokens(req),
+          padService
+        );
         res.json(result);
       } catch (e) {
         next(e);

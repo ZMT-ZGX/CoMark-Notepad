@@ -8,7 +8,7 @@
 
 import { state, $ } from './js/core.js';
 import { initTheme } from './js/theme.js';
-import { loadPadContent, renderPadTabs, refreshPads, updateLockButton, initLockButton } from './js/pads.js';
+import { loadPadContent, refreshPads, initLockButton, selectInitialPad } from './js/pads.js';
 import { initFileSearch, initFileUpload, startTimeLabelUpdater, stopTimeLabelUpdater } from './js/files.js';
 import { initPasswordModal, initUnlockModal } from './js/modals.js';
 import { initInvitation } from './js/invitation.js';
@@ -30,14 +30,18 @@ function updateMobileClass() {
   document.documentElement.classList.toggle('is-mobile', window.innerWidth <= 600);
 }
 function syncVisualViewport() {
-  const height = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+  const vv = window.visualViewport;
+  const height = vv ? vv.height : window.innerHeight;
+  const top = vv ? vv.offsetTop : 0;
   document.documentElement.style.setProperty('--vvh', `${Math.round(height)}px`);
+  document.documentElement.style.setProperty('--vvt', `${Math.round(top)}px`);
 }
 updateMobileClass();
 syncVisualViewport();
 
 if (window.visualViewport) {
   window.visualViewport.addEventListener('resize', syncVisualViewport);
+  window.visualViewport.addEventListener('scroll', syncVisualViewport);
 }
 
 let resizeTimer;
@@ -58,13 +62,16 @@ window.addEventListener('orientationchange', () => {
 });
 
 // --- Visibility change (coordinates files + ws modules) ---
-document.addEventListener('visibilitychange', () => {
+document.addEventListener('visibilitychange', async () => {
   if (document.hidden) {
     stopTimeLabelUpdater();
   } else {
     startTimeLabelUpdater();
-    refreshPads();
-    if (state.ws && state.ws.readyState !== WebSocket.OPEN) connectWS();
+    await refreshPads();
+  selectInitialPad();
+    if (state.currentPadId != null && state.pads.some((p) => p.id === state.currentPadId)) {
+      if (state.ws && !state.ws._stopped && state.ws.readyState !== WebSocket.OPEN) connectWS();
+    }
   }
 });
 
@@ -103,14 +110,13 @@ async function init() {
   // 4404 "Pad not found", so stay deliberately offline until a pad exists —
   // switchPad() connects the moment the first one is created.
   await refreshPads();
+  selectInitialPad();
   // Hash routing (R7): honor #/pad/<id> / #/trash before the default load so
   // a shared link lands directly on the right pad without a double load.
   const routed = applyRoute();
-  if (!routed) {
+  if (!routed && state.currentPadId != null && state.pads.some((p) => p.id === state.currentPadId)) {
     await loadPadContent();
-    if (state.pads.some((p) => p.id === state.currentPadId)) {
-      connectWS();
-    }
+    connectWS();
   }
 }
 

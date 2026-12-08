@@ -1,5 +1,5 @@
 /**
- * Mobile touch-gesture module — powered by AlloyFinger.
+ * Mobile touch-gesture module — passive native touch swipe detection.
  *
  * Only initialised on mobile viewports (`.is-mobile` on <html>).
  * Provides:
@@ -7,103 +7,96 @@
  *   - Swipe Down on the main area → close open modals
  */
 
-import { state, $, showToast } from './core.js';
+import { state, showToast } from './core.js';
 import { switchPad } from './pads.js';
 import { closeAllModals, hasOpenModal } from './modal-manager.js';
 
-/* global AlloyFinger */
+const SWIPE_MIN_PX = 60;
+const SWIPE_MAX_MS = 350;
 
-/**
- * Navigate to the adjacent pad in the given direction.
- * @param {'left'|'right'} direction
- */
 function navigatePad(direction) {
   const pads = state.pads;
   if (pads.length <= 1) return;
 
   const idx = pads.findIndex((p) => p.id === state.currentPadId);
-  let nextIdx;
-  if (direction === 'left') {
-    nextIdx = (idx + 1) % pads.length;
-  } else {
-    nextIdx = (idx - 1 + pads.length) % pads.length;
-  }
+  const nextIdx = direction === 'left'
+    ? (idx + 1) % pads.length
+    : (idx - 1 + pads.length) % pads.length;
 
   const target = pads[nextIdx];
   switchPad(target.id);
   showToast(`Pad ${target.id}`);
 }
 
-function anyModalOpen() {
-  return hasOpenModal();
-}
+let detachListeners = null;
 
-let gestureInstance = null;
-
-/**
- * Initialise touch gestures on the main content area.
- * No-op when AlloyFinger is unavailable or the viewport is desktop-sized.
- * Re-initialises automatically when switching between mobile/desktop.
- */
 export function initGestures() {
-  if (typeof AlloyFinger === 'undefined') return;
-
   const isMobile = document.documentElement.classList.contains('is-mobile');
-
-  // Tear down existing instance when switching to desktop
   if (!isMobile) {
-    if (gestureInstance) {
-      gestureInstance.destroy?.();
-      gestureInstance = null;
-    }
+    reinitGesturesTeardown();
     return;
   }
 
   const main = document.querySelector('main');
-  if (!main) return;
+  if (!main || detachListeners) return;
 
-  // Avoid double-init
-  if (gestureInstance) return;
+  let startX = 0;
+  let startY = 0;
+  let startTime = 0;
+  let startTarget = null;
+  let tracking = false;
 
-  // Swipe detection threshold — AlloyFinger fires `swipe` only when the
-  // touch movement is fast enough (< ~300 ms).  Slower drags are treated
-  // as pressMove and ignored here, so normal textarea scrolling is safe.
+  const onTouchStart = (e) => {
+    if (e.touches.length !== 1) {
+      tracking = false;
+      return;
+    }
+    const t = e.touches[0];
+    startX = t.clientX;
+    startY = t.clientY;
+    startTime = Date.now();
+    startTarget = e.target instanceof Element ? e.target : null;
+    tracking = true;
+  };
 
-  gestureInstance = new AlloyFinger(main, {
-    swipe(evt) {
-      // If a modal is open, any swipe should close it first.
-      if (anyModalOpen()) {
-        closeAllModals();
-        return;
-      }
+  const onTouchCancel = () => { tracking = false; };
 
-      // Fast horizontal swipe inside the textarea is text selection / caret
-      // motion — never treat it as a pad switch.
-      const origin = evt.target || evt.srcEvent?.target;
-      if (origin && origin.closest && origin.closest('#text-input')) return;
+  const onTouchEnd = (e) => {
+    if (!tracking) return;
+    tracking = false;
+    const t = e.changedTouches[0];
+    if (!t || Date.now() - startTime > SWIPE_MAX_MS) return;
+    const dx = t.clientX - startX;
+    const dy = t.clientY - startY;
 
-      switch (evt.direction) {
-        case 'Left':
-          navigatePad('left');
-          break;
-        case 'Right':
-          navigatePad('right');
-          break;
-        case 'Down':
-          break;
-      }
-    },
-  });
+    if (hasOpenModal()) {
+      if (dy > SWIPE_MIN_PX && Math.abs(dy) > Math.abs(dx) * 1.5) closeAllModals();
+      return;
+    }
+
+    if (startTarget && startTarget.closest('#text-input')) return;
+    if (Math.abs(dx) >= SWIPE_MIN_PX && Math.abs(dx) > Math.abs(dy) * 1.5) {
+      navigatePad(dx < 0 ? 'left' : 'right');
+    }
+  };
+
+  main.addEventListener('touchstart', onTouchStart, { passive: true });
+  main.addEventListener('touchend', onTouchEnd, { passive: true });
+  main.addEventListener('touchcancel', onTouchCancel, { passive: true });
+
+  detachListeners = () => {
+    main.removeEventListener('touchstart', onTouchStart);
+    main.removeEventListener('touchend', onTouchEnd);
+    main.removeEventListener('touchcancel', onTouchCancel);
+    detachListeners = null;
+  };
 }
 
-/**
- * Re-evaluate gesture binding after viewport changes.
- * Call this from the resize/orientationchange handler.
- */
+function reinitGesturesTeardown() {
+  if (detachListeners) detachListeners();
+}
+
 export function reinitGesturesOnResize() {
-  if (gestureInstance) {
-    gestureInstance.destroy?.();
-    gestureInstance = null;
-  }
+  reinitGesturesTeardown();
   initGestures();
 }

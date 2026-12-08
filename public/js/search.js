@@ -13,6 +13,7 @@ const SEARCH_DEBOUNCE_MS = 300;
 let debounceTimer = null;
 let searchAbort = null;
 let lastQuery = '';
+let searchSeq = 0;
 
 export function toggleSearch() {
   const bar = $('#search-bar');
@@ -40,15 +41,18 @@ export function initSearch() {
 
   input.addEventListener('input', () => {
     clearTimeout(debounceTimer);
+    if (searchAbort) searchAbort.abort();
     const q = input.value.trim();
     if (!q) {
-      $('#search-results').innerHTML = '';
+      lastQuery = '';
+      searchSeq++;
+      $('#search-results').replaceChildren();
       return;
     }
     debounceTimer = setTimeout(() => runSearch(q), SEARCH_DEBOUNCE_MS);
   });
 
-  input.addEventListener('keydown', (e) => {
+  bar.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       e.preventDefault();
       closeSearch();
@@ -57,15 +61,22 @@ export function initSearch() {
 }
 
 function closeSearch() {
+  clearTimeout(debounceTimer);
+  debounceTimer = null;
+  if (searchAbort) searchAbort.abort();
+  searchAbort = null;
+  lastQuery = '';
+  searchSeq++;
   const bar = $('#search-bar');
   if (!bar) return;
   bar.hidden = true;
   $('#search-input').value = '';
-  $('#search-results').innerHTML = '';
+  $('#search-results').replaceChildren();
 }
 
 async function runSearch(q) {
   const resultsEl = $('#search-results');
+  const seq = ++searchSeq;
   lastQuery = q;
   if (searchAbort) searchAbort.abort();
   searchAbort = new AbortController();
@@ -76,9 +87,11 @@ async function runSearch(q) {
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
+    if (seq !== searchSeq || q !== lastQuery || $('#search-bar').hidden) return;
     renderResults(data.results || [], q);
   } catch (e) {
     if (e && e.name === 'AbortError') return;
+    if (seq !== searchSeq || $('#search-bar').hidden) return;
     showSearchEmpty(resultsEl, '搜索失败');
   }
 }

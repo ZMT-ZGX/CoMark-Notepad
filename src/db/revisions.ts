@@ -27,6 +27,48 @@ import type { PadRevision, PadRevisionMeta } from '../types';
  * duplicated 100KB body. Atomic, the bookkeeping always describes the
  * snapshots that actually exist.
  */
+let cachedTxn: {
+  db: any;
+  fn: (
+    rev: { padId: number; text: string; textVersion: number; authorCode: string | null },
+    maxPerPad: number,
+    createdAt: number
+  ) => PadRevision;
+} | null = null;
+
+function getSnapshotTxn(db: any) {
+  if (cachedTxn && cachedTxn.db === db) return cachedTxn.fn;
+  const fn = db.transaction(
+    (
+      rev: { padId: number; text: string; textVersion: number; authorCode: string | null },
+      maxPerPad: number,
+      createdAt: number
+    ): PadRevision => {
+      const result = sqlite
+        .prepareCached(
+          'INSERT INTO pad_revisions (pad_id, text, text_version, author_code, created_at) VALUES (?, ?, ?, ?, ?)'
+        )
+        .run(rev.padId, rev.text, rev.textVersion, rev.authorCode ?? null, createdAt);
+      pruneRevisions(rev.padId, maxPerPad);
+      sqlite
+        .prepareCached(
+          'UPDATE pads SET last_revision_at = ?, last_revision_version = ? WHERE id = ?'
+        )
+        .run(createdAt, rev.textVersion, rev.padId);
+      return {
+        id: Number(result.lastInsertRowid),
+        padId: rev.padId,
+        text: rev.text,
+        textVersion: rev.textVersion,
+        authorCode: rev.authorCode ?? null,
+        createdAt,
+      };
+    }
+  );
+  cachedTxn = { db, fn };
+  return fn;
+}
+
 function writeSnapshot(
   rev: {
     padId: number;
@@ -41,32 +83,7 @@ function writeSnapshot(
   // Lazy require: db/index.ts loads pads.ts before this module and the two
   // must not depend on each other at load time.
   const pads = require('./pads');
-  const run = db.transaction((): PadRevision => {
-    const result = db
-      .prepare(
-        'INSERT INTO pad_revisions (pad_id, text, text_version, author_code, created_at) VALUES (?, ?, ?, ?, ?)'
-      )
-      .run(rev.padId, rev.text, rev.textVersion, rev.authorCode ?? null, createdAt);
-    // Plain statements on the same handle, so both join this transaction.
-    pruneRevisions(rev.padId, maxPerPad);
-    // Throttle bookkeeping: time and version of the newest snapshot.
-    sqlite
-      .prepareCached('UPDATE pads SET last_revision_at = ?, last_revision_version = ? WHERE id = ?')
-      .run(createdAt, rev.textVersion, rev.padId);
-    return {
-      id: Number(result.lastInsertRowid),
-      padId: rev.padId,
-      text: rev.text,
-      textVersion: rev.textVersion,
-      authorCode: rev.authorCode ?? null,
-      createdAt,
-    };
-  });
-  const saved = run();
-  // The in-memory copy of the bookkeeping is updated only AFTER the commit.
-  // Inside the transaction, a failed COMMIT would have rolled the row back
-  // while leaving the cache ahead of it — and the next write, seeing a fresh
-  // `lastRevisionAt`, would skip the snapshot that was never stored.
+  const saved = getSnapshotTxn(db)(rev, maxPerPad, createdAt);
   pads.syncRevisionMetaCache(rev.padId, createdAt, rev.textVersion);
   return saved;
 }
@@ -114,28 +131,26 @@ function findRevision(padId: number, revisionId: number): PadRevision | undefine
  * possible even after years of pruning.
  */
 function pruneRevisions(padId: number, maxPerPad: number): void {
-  const db = sqlite.getDb();
-  const anchor = db
-    .prepare('SELECT id FROM pad_revisions WHERE pad_id = ? ORDER BY id ASC LIMIT 1')
+  const total = sqlite
+    .prepareCached('SELECT COUNT(*) FROM pad_revisions WHERE pad_id = ?')
+    .pluck()
+    .get(padId) as number;
+  if (total <= maxPerPad) return;
+  const anchor = sqlite
+    .prepareCached('SELECT id FROM pad_revisions WHERE pad_id = ? ORDER BY id ASC LIMIT 1')
     .get(padId);
-  db.prepare(
-    `DELETE FROM pad_revisions
-     WHERE pad_id = ?
-       AND id NOT IN (SELECT id FROM pad_revisions WHERE pad_id = ? ORDER BY id DESC LIMIT ?)
-       AND id != ?`
-  ).run(padId, padId, maxPerPad, anchor?.id ?? -1);
-}
-
-function countRevisions(padId: number): number {
-  return sqlite
-    .prepareCached('SELECT COUNT(*) AS cnt FROM pad_revisions WHERE pad_id = ?')
-    .get(padId).cnt;
+  sqlite
+    .prepareCached(
+      `DELETE FROM pad_revisions
+       WHERE pad_id = ?
+         AND id NOT IN (SELECT id FROM pad_revisions WHERE pad_id = ? ORDER BY id DESC LIMIT ?)
+         AND id != ?`
+    )
+    .run(padId, padId, maxPerPad, anchor?.id ?? -1);
 }
 
 module.exports = {
   writeSnapshot,
   listRevisions,
   findRevision,
-  pruneRevisions,
-  countRevisions,
 };

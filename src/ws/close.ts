@@ -36,4 +36,18 @@ function safeClose(ws: CoMarkWebSocket, code: number, reason: string): void {
   } catch {}
 }
 
-module.exports = { safeClose, MAX_CLOSE_REASON_BYTES };
+/** Close every WebSocket connected to `padId`, if any. */
+function closePadClients(
+  getPadClients: (padId: number) => Set<CoMarkWebSocket> | undefined,
+  padId: number,
+  code: number,
+  reason: string
+): void {
+  const clients = getPadClients(padId);
+  if (!clients) return;
+  for (const ws of Array.from(clients)) {
+    safeClose(ws, code, reason);
+  }
+}
+
+module.exports = { safeClose, closePadClients };

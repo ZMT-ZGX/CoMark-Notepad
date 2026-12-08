@@ -12,11 +12,17 @@ export function initQR() {
   const qrImg = $('#qr-image');
   let qrLoaded = false;
 
-  titleEl.addEventListener('mouseenter', () => {
+  qrImg.addEventListener('error', () => { qrLoaded = false; });
+
+  titleEl.addEventListener('pointerenter', (e) => {
+    if (e.pointerType !== 'mouse') return;
     if (!qrLoaded) { qrImg.src = '/api/qrcode'; qrLoaded = true; }
     qrPopup.hidden = false;
   });
-  titleEl.addEventListener('mouseleave', () => { qrPopup.hidden = true; });
+  titleEl.addEventListener('pointerleave', (e) => {
+    if (e.pointerType !== 'mouse') return;
+    qrPopup.hidden = true;
+  });
   titleEl.addEventListener('click', (e) => {
     if ('ontouchstart' in window || navigator.maxTouchPoints > 0) {
       e.stopPropagation();

@@ -4,9 +4,8 @@
 // (a redeemed passphrase, or admin-granted trusted status). This module
 // polls /api/write-access/status, toggles the editor's readOnly flag, shows
 // the banner + passphrase modal, and exposes the admin member-management
-// panel (X-Admin-Token is kept in sessionStorage, not localStorage, so it
-// does not survive a browser restart — break-glass credentials should not
-// persist silently).
+// panel (X-Admin-Token is kept strictly in memory and never persisted to
+// Web Storage so break-glass credentials never survive reload or leak via storage).
 import { state, $, showToast } from './core.js';
 import { openModal, closeModal, withPending } from './modal-manager.js';
 import {
@@ -21,31 +20,15 @@ import {
 } from './server.js';
 
 // --- State: values only — every mutation goes through a core.js setter ---
-try {
-  state.setAdminToken(sessionStorage.getItem('admin-token'));
-} catch {
-  state.setAdminToken(null);
-}
+state.setAdminToken(null);
 
 const textarea = () => $('#text-input');
-
-// Escape a value for interpolation into an innerHTML template. Only the
-// handful of member-list call sites need it; lists built from fixed strings
-// stay as-is.
-function escapeHtml(value) {
-  return String(value)
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
-}
 
 /** Write buttons that must be disabled while read-only. */
 function writeButtons() {
   return [
-    $('#upload-btn-wrap') || document.querySelector('.upload-btn'),
-    $('#invite-btn'),
+    document.querySelector('.upload-btn'),
+    $('#generate-invite-btn'),
     $('#pad-lock-btn'),
     $('#file-input'),
   ].filter(Boolean);
@@ -83,7 +66,7 @@ function applyReadOnlyMode() {
   }
 }
 
-export async function refreshWriteStatus() {
+async function refreshWriteStatus() {
   try {
     const data = await fetchWriteStatus();
     state.setWriteAccess({ gated: !!data.gated, writeAccess: data.writeAccess });
@@ -96,7 +79,7 @@ export async function refreshWriteStatus() {
 
 // --- Passphrase modal ---
 
-export function showPassphraseModal() {
+function showPassphraseModal() {
   const m = $('#write-access-modal');
   if (!m) return;
   openModal(m);
@@ -161,6 +144,9 @@ async function releaseAccess() {
 
 // --- Profile (display name) modal ---
 
+let profileFetchSeq = 0;
+let membersRenderSeq = 0;
+
 function showProfileModal() {
   const m = $('#profile-modal');
   if (!m) return;
@@ -168,9 +154,10 @@ function showProfileModal() {
   const input = $('#profile-name');
   const err = $('#profile-error');
   if (err) err.hidden = true;
-  // Prefill from current /api/auth/me (state.userCode is the fallback label).
+  const seq = ++profileFetchSeq;
   fetchMe()
     .then((me) => {
+      if (seq !== profileFetchSeq || m.hidden) return;
       if (input) input.value = (me && me.displayName) || '';
     })
     .catch(() => {});
@@ -216,41 +203,74 @@ function hideMembersModal() {
   closeModal('members-modal');
 }
 
+function createEmptyMemberRow(text) {
+  const li = document.createElement('li');
+  li.className = 'members-empty';
+  li.textContent = text;
+  return li;
+}
+
+function createMemberActionBtn(code, action, label) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'member-action';
+  btn.dataset.code = code;
+  btn.dataset.action = action;
+  btn.textContent = label;
+  return btn;
+}
+
 async function renderMembersList() {
   const token = state.adminToken;
   const list = $('#members-list');
   if (!list) return;
+  const seq = ++membersRenderSeq;
   if (!token) {
-    list.innerHTML = '<li class="members-empty">请先输入管理员令牌</li>';
+    list.replaceChildren(createEmptyMemberRow('请先输入管理员令牌'));
     return;
   }
-  list.innerHTML = '<li class="members-empty">加载中…</li>';
+  list.replaceChildren(createEmptyMemberRow('加载中…'));
   try {
     const members = await fetchMembersApi(token);
+    if (seq !== membersRenderSeq) return;
     if (!members.length) {
-      list.innerHTML = '<li class="members-empty">暂无成员</li>';
+      list.replaceChildren(createEmptyMemberRow('暂无成员'));
       return;
     }
-    list.innerHTML = members
-      .map((m) => {
-        // displayName is user-controlled — never interpolate it raw into
-        // HTML. The code is server-generated but escaped as well so the row
-        // template stays safe by construction.
-        const name = escapeHtml(m.displayName || m.code.slice(0, 8));
-        const code = escapeHtml(m.code);
-        const trusted = m.writeAccess && m.writeAccess.allowed && m.writeAccess.permanent;
-        const temp = m.writeAccess && m.writeAccess.allowed && !m.writeAccess.permanent;
-        const days = m.writeAccess && m.writeAccess.daysRemaining;
-        const tag = trusted ? '<span class="member-tag trusted">永久</span>' : temp ? `<span class="member-tag temp">临时 ${days}天</span>` : '<span class="member-tag none">只读</span>';
-        return `<li class="member-row" data-code="${code}">
-          <span class="member-name">${name}</span>
-          ${tag}
-          <button class="member-action" data-action="${trusted ? 'revoke' : 'trust'}">${trusted ? '撤销' : '授予永久'}</button>
-        </li>`;
-      })
-      .join('');
+    const rows = members.map((m) => {
+      const li = document.createElement('li');
+      li.className = 'member-row';
+      li.dataset.code = m.code;
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'member-name';
+      nameEl.textContent = m.displayName || m.code.slice(0, 8);
+
+      const trusted = !!(m.writeAccess && m.writeAccess.allowed && m.writeAccess.permanent);
+      const temp = !!(m.writeAccess && m.writeAccess.allowed && !m.writeAccess.permanent);
+      const days = m.writeAccess && m.writeAccess.daysRemaining;
+
+      const tag = document.createElement('span');
+      if (trusted) {
+        tag.className = 'member-tag trusted';
+        tag.textContent = '永久';
+      } else if (temp) {
+        tag.className = 'member-tag temp';
+        tag.textContent = `临时 ${days ?? 0}天`;
+      } else {
+        tag.className = 'member-tag none';
+        tag.textContent = '只读';
+      }
+
+      li.append(nameEl, tag);
+      if (!trusted) li.appendChild(createMemberActionBtn(m.code, 'trust', '授予永久'));
+      if (trusted || temp) li.appendChild(createMemberActionBtn(m.code, 'revoke', '撤销'));
+      return li;
+    });
+    list.replaceChildren(...rows);
   } catch (e) {
-    list.innerHTML = `<li class="members-empty">${escapeHtml(String(e.message || e))}</li>`;
+    if (seq !== membersRenderSeq) return;
+    list.replaceChildren(createEmptyMemberRow(String(e.message || e)));
   }
 }
 
@@ -258,11 +278,7 @@ async function saveAdminToken() {
   const input = $('#members-admin-token');
   if (!input) return;
   const token = input.value.trim();
-  state.setAdminToken(token);
-  try {
-    if (token) sessionStorage.setItem('admin-token', token);
-    else sessionStorage.removeItem('admin-token');
-  } catch {}
+  state.setAdminToken(token || null);
   await renderMembersList();
 }
 
@@ -315,7 +331,7 @@ export function initWriteAccess() {
     phraseInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
-        submitPassphrase();
+        $('#write-access-submit')?.click();
       }
     });
   }
@@ -327,6 +343,15 @@ export function initWriteAccess() {
 
   const profileBtn = $('#profile-btn');
   if (profileBtn) profileBtn.addEventListener('click', showProfileModal);
+  const profileName = $('#profile-name');
+  if (profileName) {
+    profileName.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        $('#profile-submit')?.click();
+      }
+    });
+  }
   const profileSubmit = $('#profile-submit');
   if (profileSubmit) profileSubmit.addEventListener('click', (e) => withPending(e.currentTarget, submitProfile));
   const profileCancel = $('#profile-cancel');
@@ -336,6 +361,15 @@ export function initWriteAccess() {
   if (membersBtn) membersBtn.addEventListener('click', showMembersModal);
   const membersClose = $('#members-close');
   if (membersClose) membersClose.addEventListener('click', hideMembersModal);
+  const membersTokenInput = $('#members-admin-token');
+  if (membersTokenInput) {
+    membersTokenInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        $('#members-save-token')?.click();
+      }
+    });
+  }
   const membersSaveToken = $('#members-save-token');
   if (membersSaveToken) membersSaveToken.addEventListener('click', (e) => withPending(e.currentTarget, saveAdminToken));
   const membersList = $('#members-list');

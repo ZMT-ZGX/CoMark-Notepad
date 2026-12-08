@@ -38,11 +38,20 @@ function remove(token: string): { ok: boolean; revokedGrants: number } | false {
 }
 
 function hasAccessGrant(grantorCode: string, granteeCode: string): boolean {
-  const db = sqlite.getDb();
-  const row = db
-    .prepare('SELECT 1 FROM access_grants WHERE grantor_code = ? AND grantee_code = ? LIMIT 1')
+  const row = sqlite
+    .prepareCached(
+      'SELECT 1 FROM access_grants WHERE grantor_code = ? AND grantee_code = ? LIMIT 1'
+    )
     .get(grantorCode, granteeCode);
   return !!row;
+}
+
+function listGrantorCodesByGrantee(granteeCode: string): Set<string> {
+  const rows = sqlite
+    .prepareCached('SELECT grantor_code FROM access_grants WHERE grantee_code = ?')
+    .pluck()
+    .all(granteeCode) as string[];
+  return new Set(rows);
 }
 
 function addGrant(grant: AccessGrant): void {
@@ -52,15 +61,20 @@ function addGrant(grant: AccessGrant): void {
   // grant row is left behind if the limit was reached, and provides defense in
   // depth against a race on max_uses even though better-sqlite3 is synchronous.
   const txn = db.transaction((g: AccessGrant) => {
+    const dup = db
+      .prepare('SELECT 1 FROM access_grants WHERE grantor_code = ? AND grantee_code = ?')
+      .get(g.grantorCode, g.granteeCode);
+    if (dup) throw new Error('GRANT_ALREADY_EXISTS');
+    const now = Date.now();
     const upd = db
       .prepare(
-        'UPDATE invitations SET use_count = use_count + 1 WHERE token = ? AND (max_uses = 0 OR use_count < max_uses)'
+        'UPDATE invitations SET use_count = use_count + 1 WHERE token = ? AND (expires_at IS NULL OR expires_at >= ?) AND (max_uses = 0 OR use_count < max_uses)'
       )
-      .run(g.inviteToken);
+      .run(g.inviteToken, now);
     if (upd.changes === 0) throw new Error('INVITE_LIMIT_REACHED');
     db.prepare(
       'INSERT INTO access_grants (invite_token, grantor_code, grantee_code, granted_at) VALUES (?, ?, ?, ?)'
-    ).run(g.inviteToken, g.grantorCode, g.granteeCode, g.grantedAt || Date.now());
+    ).run(g.inviteToken, g.grantorCode, g.granteeCode, g.grantedAt || now);
   });
   txn(grant);
 }
@@ -106,6 +120,7 @@ module.exports = {
   create,
   remove,
   hasAccessGrant,
+  listGrantorCodesByGrantee,
   addGrant,
   listByCreator,
   listGrantsByGrantee,

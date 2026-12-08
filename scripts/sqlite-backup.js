@@ -79,10 +79,19 @@ function verify(snapshotPath, live, filesDir) {
     // that are not on disk restores to a pile of broken links, so compare the
     // two now: tar runs right after this script, so what is on disk at this
     // moment is exactly what the archive will contain.
-    const missing = snapshot
-      .prepare('SELECT id, filename FROM files')
+    const hasSizeCol = snapshot
+      .prepare('PRAGMA table_info(files)')
       .all()
-      .filter((row) => !fs.existsSync(path.join(filesDir, row.filename)));
+      .some((col) => col.name === 'size');
+    const selectCols = hasSizeCol ? 'id, filename, size' : 'id, filename';
+    const missing = snapshot
+      .prepare(`SELECT ${selectCols} FROM files`)
+      .all()
+      .filter((row) => {
+        const st = fs.lstatSync(path.join(filesDir, row.filename), { throwIfNoEntry: false });
+        if (!st || !st.isFile()) return true;
+        return hasSizeCol && Number.isFinite(row.size) && st.size !== row.size;
+      });
     if (missing.length === 0) {
       console.log(`  uploads: all ${fileCount} files present on disk`);
       console.log(`  sqlite snapshot ok -> ${snapshotPath}`);
@@ -126,24 +135,23 @@ function verify(snapshotPath, live, filesDir) {
 
 function main() {
   const stamp = process.env.STAMP;
-  if (!stamp) {
-    console.error('STAMP env var is required');
+  if (!stamp || !/^[a-zA-Z0-9._-]+$/.test(stamp) || stamp.includes('..')) {
+    console.error('Valid STAMP env var is required');
     process.exit(1);
   }
 
   const dataDir = process.env.DATA_DIR || '/app/data';
   const src = path.join(dataDir, 'store.db');
   const dest = path.join(dataDir, 'backups', `${stamp}.db`);
-  const filesDir = path.join(dataDir, 'files');
+  const filesDir = process.env.FILES_DIR || path.join(dataDir, 'files');
 
   fs.mkdirSync(path.dirname(dest), { recursive: true });
 
   // Opened read-write on purpose: in WAL mode a read-only connection can fail
-  // if it needs to create the -shm file. Multiple concurrent connections are
-  // safe here — the app already runs with WAL and busy_timeout. Kept open
-  // through verification: the live database is what separates a racing
-  // delete from real loss.
+  // if it needs to create the -shm file. Also set busy_timeout per-connection
+  // (it is NOT database-wide in SQLite).
   const db = new Database(src);
+  db.pragma('busy_timeout = 5000');
   db
     .backup(dest)
     .then(() => verify(dest, db, filesDir))

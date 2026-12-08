@@ -6,13 +6,29 @@ import type { DataStore, WriteGrant, WriteAccessStatus } from '../types';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-const DENIED: WriteAccessStatus = {
+const DENIED: WriteAccessStatus = Object.freeze({
   allowed: false,
   source: null,
   expiresAt: null,
   permanent: false,
   daysRemaining: null,
-};
+});
+
+const OPEN_STATUS: WriteAccessStatus = Object.freeze({
+  allowed: true,
+  source: 'open',
+  expiresAt: null,
+  permanent: true,
+  daysRemaining: null,
+});
+
+const ADMIN_STATUS: WriteAccessStatus = Object.freeze({
+  allowed: true,
+  source: 'admin',
+  expiresAt: null,
+  permanent: true,
+  daysRemaining: null,
+});
 
 /**
  * Gates every write path.
@@ -33,24 +49,20 @@ class WriteAccessService {
   private mode: 'open' | 'gated';
   private passphrases: string[];
   private ttlDays: number;
-  private renewThresholdDays: number;
+  private renewThresholdMs: number;
 
   constructor(store: DataStore, config: any) {
     this.store = store;
     this.mode = config.WRITE_ACCESS_MODE;
     this.passphrases = config.WRITE_PASSPHRASES || [];
     this.ttlDays = config.WRITE_GRANT_TTL_DAYS;
-    // A threshold at or above the TTL leaves no renewal window: `remaining`
-    // starts at the TTL and only decays, so it would sit below the threshold
-    // from the moment the grant is written and every accepted write would
-    // re-write the same expiry — one extra DB write per keystroke for no
-    // benefit. Fall back to half the TTL so a real window (at least one day)
-    // always exists. The default (5 of 7) is untouched.
+    // Measure threshold in milliseconds so WRITE_GRANT_TTL_DAYS=1 retains a
+    // real 12-hour window instead of hitting a keystroke-by-keystroke write.
     const configuredThreshold = config.WRITE_GRANT_RENEW_THRESHOLD_DAYS ?? 5;
-    this.renewThresholdDays =
+    this.renewThresholdMs =
       configuredThreshold >= this.ttlDays
-        ? Math.max(1, Math.floor(this.ttlDays / 2))
-        : configuredThreshold;
+        ? Math.floor((this.ttlDays * DAY_MS) / 2)
+        : configuredThreshold * DAY_MS;
   }
 
   /** True when the gate is enforced at all. */
@@ -107,28 +119,12 @@ class WriteAccessService {
    * hold a separate break-glass credential).
    */
   status(userId: string | null, isAdminUser = false): WriteAccessStatus {
-    if (!this.gated) {
-      return {
-        allowed: true,
-        source: 'open',
-        expiresAt: null,
-        permanent: true,
-        daysRemaining: null,
-      };
-    }
+    if (!this.gated) return OPEN_STATUS;
     // Admin bypasses the gate even without a session: ADMIN_TOKEN is a
     // break-glass credential, and some admin flows (creating the initial
     // public pad, granting the first trusted member) happen before any user
     // identity exists.
-    if (isAdminUser) {
-      return {
-        allowed: true,
-        source: 'admin',
-        expiresAt: null,
-        permanent: true,
-        daysRemaining: null,
-      };
-    }
+    if (isAdminUser) return ADMIN_STATUS;
     if (!userId) return DENIED;
     return this.toStatus(this.store.findWriteGrant(userId), Date.now());
   }
@@ -156,11 +152,18 @@ class WriteAccessService {
     const now = Date.now();
     // days === 0 means "use the default"; null (no suffix) means the same.
     const days = match.days && match.days > 0 ? match.days : this.ttlDays;
+    const candidateExpiresAt = now + days * DAY_MS;
+    // Preserve an existing longer active grant instead of downgrading via a
+    // shorter-TTL passphrase.
+    const expiresAt =
+      existing && existing.expiresAt != null && existing.expiresAt > candidateExpiresAt
+        ? existing.expiresAt
+        : candidateExpiresAt;
     const grant: WriteGrant = {
       userCode: userId,
       source: 'passphrase',
       grantedAt: now,
-      expiresAt: now + days * DAY_MS,
+      expiresAt,
       lastUsedAt: now,
       // 'passphrase' marks a self-redeemed grant, distinguishing it from the
       // granting admin's code that grantTrusted writes. Never the phrase.
@@ -200,7 +203,17 @@ class WriteAccessService {
     if (!this.gated || !userId || !status.allowed) return;
     if (status.expiresAt == null) return; // permanent grant — nothing to renew
     const remaining = status.expiresAt - Date.now();
-    if (remaining > this.renewThresholdDays * DAY_MS) return;
+    if (remaining > this.renewThresholdMs) return;
+    // Do not auto-renew grants issued with a custom short passphrase TTL (< ttlDays)
+    // up to the full default TTL on first write.
+    const grant = this.store.findWriteGrant(userId);
+    if (
+      grant &&
+      grant.expiresAt != null &&
+      grant.expiresAt - grant.grantedAt < this.ttlDays * DAY_MS - 1000
+    ) {
+      return;
+    }
     this.store.touchWriteGrant(userId, Date.now() + this.ttlDays * DAY_MS);
   }
 

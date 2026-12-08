@@ -1,15 +1,18 @@
-import { state, $, showToast, getPadToken, setPadToken } from './core.js';
+import { state, $, showToast, setPadToken } from './core.js';
 import { setPadPassword, unlockPadApi } from './server.js';
-import { refreshPads, loadPadContent, updateLockButton, renderPadTabs } from './pads.js';
+import { refreshPads, loadPadContent } from './pads.js';
 import { connectWS } from './ws.js';
 import { openModal, closeModal, withPending } from './modal-manager.js';
 
 // --- Password Modal ---
 
+let passwordTargetPadId = null;
 let passwordMode = 'set';
 
 export function showPasswordModal(mode) {
-  passwordMode = mode;
+  if (state.currentPadId == null) return;
+  passwordTargetPadId = state.currentPadId;
+  passwordMode = mode || 'set';
   const modal = $('#password-modal');
   const title = $('#password-modal-title');
   const desc = $('#password-modal-desc');
@@ -47,27 +50,45 @@ export function showPasswordModal(mode) {
 
 function hidePasswordModal() {
   closeModal('password-modal');
+  passwordTargetPadId = null;
 }
 
 export function initPasswordModal() {
   $('#password-cancel').addEventListener('click', hidePasswordModal);
 
+  const onEnterSubmit = (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      $('#password-confirm-btn').click();
+    }
+  };
+  $('#password-input').addEventListener('keydown', onEnterSubmit);
+  $('#password-confirm').addEventListener('keydown', onEnterSubmit);
+  $('#password-current').addEventListener('keydown', onEnterSubmit);
+
   $('#password-confirm-btn').addEventListener('click', (e) => withPending(e.currentTarget, async () => {
+    const targetPadId = passwordTargetPadId;
+    if (targetPadId == null) return;
     const password = $('#password-input').value;
     const confirm = $('#password-confirm').value;
     const currentPassword = $('#password-current').value;
     const error = $('#password-error');
 
-    if (password && password !== confirm) {
+    if (passwordMode === 'set' && !password) {
+      error.textContent = '请输入口令';
+      error.hidden = false;
+      return;
+    }
+    if (password !== confirm) {
       error.textContent = '两次口令不一致';
       error.hidden = false;
       return;
     }
 
     try {
-      const data = await setPadPassword(state.currentPadId, password || null, currentPassword);
-      if (data.token) setPadToken(state.currentPadId, data.token);
-      else setPadToken(state.currentPadId, null);
+      const data = await setPadPassword(targetPadId, password || null, currentPassword);
+      if (data.token) setPadToken(targetPadId, data.token);
+      else setPadToken(targetPadId, null);
 
       hidePasswordModal();
       await refreshPads();
@@ -84,7 +105,7 @@ export function initPasswordModal() {
 let unlockTargetPadId = null;
 
 export function showUnlockModal(padId) {
-  if (!$('#unlock-modal').hidden) return;
+  if (padId == null || !$('#unlock-modal').hidden) return;
   unlockTargetPadId = padId;
   $('#unlock-error').hidden = true;
   $('#unlock-input').value = '';
@@ -102,7 +123,7 @@ export function initUnlockModal() {
 
   $('#unlock-confirm-btn').addEventListener('click', (e) => withPending(e.currentTarget, async () => {
     const padId = unlockTargetPadId;
-    if (!padId) return;
+    if (padId == null) return;
     const password = $('#unlock-input').value;
     const error = $('#unlock-error');
     error.hidden = true;
@@ -117,8 +138,6 @@ export function initUnlockModal() {
       await refreshPads();
       await loadPadContent();
       connectWS();
-      renderPadTabs();
-      updateLockButton();
       showToast('已解锁');
     } catch (e) {
       error.textContent = e.message;
@@ -127,7 +146,10 @@ export function initUnlockModal() {
   }));
 
   $('#unlock-input').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') $('#unlock-confirm-btn').click();
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      $('#unlock-confirm-btn').click();
+    }
   });
 }
 
@@ -143,6 +165,8 @@ export function showConfirmModal(title, desc, okText, onConfirm) {
   const cancelBtn = $('#confirm-cancel');
 
   function cleanup() {
+    cancelBtn.onclick = null;
+    okBtn.onclick = null;
     closeModal('confirm-modal');
   }
 

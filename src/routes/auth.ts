@@ -1,10 +1,13 @@
 'use strict';
 
 const express = require('express');
-const rateLimit = require('express-rate-limit');
-const { checkOrigin } = require('../middlewares/security');
+const { checkOrigin, createRateLimiter } = require('../middlewares/security');
 const { UnauthorizedError } = require('../utils/errors');
-const { generateUserCode, signSessionToken, verifySessionToken } = require('../utils/crypto');
+const {
+  generateUserCode,
+  signSessionToken,
+  verifySessionTokenWithExpiry,
+} = require('../utils/crypto');
 const session = require('../auth/session');
 const { SESSION_TOKEN_TTL_DAYS, cookieFlags } = require('../config');
 const wsConnections = require('../ws/connections');
@@ -12,13 +15,7 @@ const { safeClose } = require('../ws/close');
 const { validate } = require('../middlewares/validate');
 const { RegisterSchema, VerifySchema, UpdateProfileSchema } = require('../validators/auth');
 
-const registerLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 10,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many registration attempts.' },
-});
+const registerLimiter = createRateLimiter(15 * 60 * 1000, 10, 'Too many registration attempts.');
 
 // Receives the store facade (not the raw db modules) — AGENTS.md forbids
 // route handlers from touching `db` directly.
@@ -43,13 +40,16 @@ function createRouter(store: any) {
       store.createUser({
         code,
         createdAt: Date.now(),
-        displayName: typeof req.body?.displayName === 'string' ? req.body.displayName : null,
+        displayName:
+          typeof req.body?.displayName === 'string' && req.body.displayName
+            ? req.body.displayName
+            : null,
       });
 
       const requested = req.body.expiresInDays;
       const expiresInDays =
-        Number.isFinite(requested) && requested > 0
-          ? Math.min(Math.floor(requested), SESSION_TOKEN_TTL_DAYS)
+        Number.isFinite(requested) && requested >= 1
+          ? Math.max(1, Math.min(Math.floor(requested), SESSION_TOKEN_TTL_DAYS))
           : SESSION_TOKEN_TTL_DAYS;
 
       const token = signSessionToken(code, expiresInDays);
@@ -95,9 +95,9 @@ function createRouter(store: any) {
     (req: any, res: any, next: any) => {
       try {
         if (!req.userId) throw UnauthorizedError('Not authenticated');
-        const { displayName } = req.body;
-        store.setUserDisplayName(req.userId, displayName ?? null);
-        res.json({ ok: true, code: req.userId, displayName: displayName ?? null });
+        const normalizedDisplayName = req.body.displayName || null;
+        store.setUserDisplayName(req.userId, normalizedDisplayName);
+        res.json({ ok: true, code: req.userId, displayName: normalizedDisplayName });
       } catch (e) {
         next(e);
       }
@@ -109,19 +109,22 @@ function createRouter(store: any) {
     const cookies = parseCookies(req.headers.cookie || '');
     const cookieToken = cookies['session_token'];
     const headerToken = req.headers['x-session-token'];
-    const nowSec = Date.now() / 1000;
-    const ttl = SESSION_TOKEN_TTL_DAYS * 86400;
 
-    // Only revoke tokens that carry a valid HMAC signature. An unsigned or
-    // forged string would just insert garbage into the revoked_tokens table,
-    // gradually inflating it with every unauthenticated POST /logout request.
+    // Only revoke tokens that carry a valid HMAC signature, and use each
+    // token's actual embedded expiry so lowering SESSION_TOKEN_TTL_DAYS never
+    // resurrects long-lived sessions before they actually expire.
     const revokedTokens: string[] = [];
-    if (cookieToken && verifySessionToken(cookieToken)) {
-      session.revokeToken(cookieToken, nowSec + ttl);
+    const verifiedCookie = cookieToken ? verifySessionTokenWithExpiry(cookieToken) : null;
+    if (verifiedCookie) {
+      session.revokeToken(cookieToken, verifiedCookie.expiresAt);
       revokedTokens.push(cookieToken);
     }
-    if (headerToken && typeof headerToken === 'string' && verifySessionToken(headerToken)) {
-      session.revokeToken(headerToken, nowSec + ttl);
+    const verifiedHeader =
+      headerToken && typeof headerToken === 'string'
+        ? verifySessionTokenWithExpiry(headerToken)
+        : null;
+    if (verifiedHeader) {
+      session.revokeToken(headerToken, verifiedHeader.expiresAt);
       revokedTokens.push(headerToken);
     }
     if (revokedTokens.length > 0) {

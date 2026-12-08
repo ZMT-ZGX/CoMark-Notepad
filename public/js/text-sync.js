@@ -82,13 +82,23 @@ function rememberOperation(sync, operationId) {
 // server has already moved past, and the nack's HTTP retry would then overwrite
 // the very remote edit we were trying to merge.
 let composing = false;
+let compositionTimer = null;
+
+export function cancelComposition() {
+  clearTimeout(compositionTimer);
+  compositionTimer = null;
+  composing = false;
+}
 
 // Adopt whatever server body was parked during the composition, rebase the
 // committed local text onto it, and resume sending.
 function endComposition() {
+  clearTimeout(compositionTimer);
+  compositionTimer = null;
   if (!composing) return;
   composing = false;
   const padId = state.currentPadId;
+  if (padId == null || !findPad(padId)) return;
   // The committing `input` event has already fired (the listener below defers
   // this call by a tick for exactly that reason), so the textarea holds the
   // final local text and it is safe to make it the pending target.
@@ -148,25 +158,37 @@ function mapCaret(oldText, newText, caret) {
 // logical place in the document.
 export function setEditorText(ta, nextText) {
   if (ta.value === nextText) return;
+  const isFocused = document.activeElement === ta;
+  const scrollTop = ta.scrollTop;
+  const scrollLeft = ta.scrollLeft;
+  const dir = ta.selectionDirection;
   const start = mapCaret(ta.value, nextText, ta.selectionStart);
   const end = mapCaret(ta.value, nextText, ta.selectionEnd);
   ta.value = nextText;
-  try {
-    ta.setSelectionRange(start, end);
-  } catch {
-    /* selection is unavailable for this element type */
+  if (isFocused) {
+    try {
+      ta.setSelectionRange(start, end, dir);
+    } catch {
+      /* selection is unavailable for this element type */
+    }
   }
+  ta.scrollTop = scrollTop;
+  ta.scrollLeft = scrollLeft;
   updateCurrentPadTitle(ta.value, state.currentPadId);
 }
 
 // --- Reliable delivery primitives (per-pad) ---
 
+const WS_PATCH_MAX_CHARS = 180_000;
+
 // Send one WS patch and mark it as the single in-flight op for this pad.
-function sendPatchOverWs(patchText, sentText, padId, sync, operationId = null) {
+function sendPatchOverWs(patchText, sentText, padId, sync, operationId = null, baseVersionOverride = null) {
   const ws = state.ws;
   if (!ws || ws.readyState !== WebSocket.OPEN || ws.padId !== padId) return false;
+  if (patchText.length > WS_PATCH_MAX_CHARS) return false;
   const seq = ++patchSeq;
   const opId = operationId || `${clientInstanceId}:${padId}:${seq}`;
+  const baseVersion = typeof baseVersionOverride === 'number' ? baseVersionOverride : sync.textVersion;
   try {
     ws.send(JSON.stringify({
       type: 'patch',
@@ -174,7 +196,7 @@ function sendPatchOverWs(patchText, sentText, padId, sync, operationId = null) {
       data: patchText,
       seq,
       operationId: opId,
-      baseVersion: sync.textVersion,
+      baseVersion,
     }));
     sync.inflight = {
       kind: 'ws',
@@ -183,7 +205,7 @@ function sendPatchOverWs(patchText, sentText, padId, sync, operationId = null) {
       patchText,
       sentText,
       baseText: sync.lastSyncedText,
-      baseVersion: sync.textVersion,
+      baseVersion,
     };
     return true;
   } catch {
@@ -217,12 +239,15 @@ export function ackInflight(seq, padId = state.currentPadId, authoritativeVersio
 // offline queue against the confirmed shadow, so a dropped connection can't
 // lose local typing. Called on disconnect and on pad switch (P1 #3).
 export function requeueInflight(padId = state.currentPadId) {
+  if (padId == null) return;
   const sync = getPadSync(padId);
   const q = state.getPatchQueue(padId);
+  const inflight = sync.inflight;
+  if (!inflight && sync.pendingTarget == null && q.length === 0) return;
   const ta = textarea();
   const queuedTarget = q.length > 0 && typeof q[q.length - 1] !== 'string' ? q[q.length - 1].sentText : null;
-  const target = sync.pendingTarget ?? queuedTarget ?? ta.value;
-  const inflight = sync.inflight;
+  const fallbackTarget = padId === state.currentPadId ? ta.value : sync.lastSyncedText;
+  const target = sync.pendingTarget ?? inflight?.sentText ?? queuedTarget ?? fallbackTarget;
   const hadQueuedItem = q.length > 0;
   // Start from a clean slate: anything previously queued is now folded into
   // `target`, so keeping it would double-apply those edits.
@@ -249,13 +274,28 @@ function pump(padId = state.currentPadId) {
   if (!ws || ws.readyState !== WebSocket.OPEN || ws.padId !== padId) return;
 
   // 1) Flush the oldest offline-queue item first (older edits precede new).
-  let q = state.getPatchQueue(padId);
+  const q = state.getPatchQueue(padId);
   if (q.length > 0) {
     const item = q[0];
     const patchText = typeof item === 'string' ? item : item.patchText;
     const sentText = typeof item === 'string' ? sync.lastSyncedText : item.sentText;
     const operationId = typeof item === 'string' ? null : item.operationId;
-    if (sendPatchOverWs(patchText, sentText, padId, sync, operationId)) {
+    const itemVersion = typeof item === 'object' && item !== null && typeof item.baseVersion === 'number'
+      ? item.baseVersion
+      : null;
+    if (sync.textVersion === 0 && typeof item === 'object' && item !== null && typeof item.baseText === 'string' && !sync.lastSyncedText) {
+      sync.lastSyncedText = item.baseText;
+    }
+    if (patchText.length > WS_PATCH_MAX_CHARS) {
+      q.shift();
+      state.setPatchQueue(q, padId);
+      if (q.length === 0) hideOfflineBanner();
+      sync.pendingTarget = sentText;
+      if (itemVersion !== null && sync.textVersion === 0) sync.textVersion = itemVersion;
+      void httpFallback(padId, sync);
+      return;
+    }
+    if (sendPatchOverWs(patchText, sentText, padId, sync, operationId, sync.textVersion === 0 ? itemVersion : null)) {
       q.shift();
       state.setPatchQueue(q, padId);
       if (q.length === 0) hideOfflineBanner();
@@ -264,7 +304,7 @@ function pump(padId = state.currentPadId) {
   }
 
   // 2) Send new local edits (shadow → current textarea).
-  const currentText = sync.pendingTarget ?? textarea().value;
+  const currentText = sync.pendingTarget ?? (padId === state.currentPadId ? textarea().value : sync.lastSyncedText);
   sync.pendingTarget = currentText;
   if (currentText === sync.lastSyncedText) return;
   const dmp = getDmp();
@@ -272,20 +312,15 @@ function pump(padId = state.currentPadId) {
   const patches = dmp.patch_make(sync.lastSyncedText, currentText);
   const patchText = dmp.patch_toText(patches);
   if (!patchText) { sync.lastSyncedText = currentText; return; }
+  if (patchText.length > WS_PATCH_MAX_CHARS) {
+    void httpFallback(padId, sync);
+    return;
+  }
   sendPatchOverWs(patchText, currentText, padId, sync);
 }
 
 // Store the pad's unsent edits in localStorage while there is no usable
 // connection. Does NOT advance the confirmed shadow (that only happens on ACK).
-//
-// The queue is deliberately collapsed to a SINGLE entry: one diff from the
-// confirmed shadow straight to the newest local text. Appending one entry per
-// 300ms debounce tick looked "sequential", but every entry carried a full copy
-// of the document, so a 50KB pad went offline for two minutes and produced
-// ~20MB — far past the ~5MB localStorage quota. The write then threw, the
-// exception was swallowed, and edits disappeared while the banner still
-// promised "pending sync". Collapsing is equivalent: each chained entry was
-// diffed from the same shadow, so the last one already subsumes the others.
 function enqueuePatch(padId, sync, target, operationId = null, announce = true) {
   if (target === sync.lastSyncedText) return;
   const dmp = getDmp();
@@ -302,6 +337,8 @@ function enqueuePatch(padId, sync, target, operationId = null, announce = true) 
   q.push({
     patchText,
     sentText: target,
+    baseText: sync.lastSyncedText,
+    baseVersion: sync.textVersion,
     operationId: operationId || `${clientInstanceId}:${padId}:${++patchSeq}`,
   });
   state.setPatchQueue(q, padId);
@@ -309,16 +346,15 @@ function enqueuePatch(padId, sync, target, operationId = null, announce = true) 
 }
 
 function queueOfflineDiff(padId, sync) {
-  enqueuePatch(padId, sync, textarea().value);
+  const target = padId === state.currentPadId ? textarea().value : (sync.pendingTarget ?? sync.lastSyncedText);
+  enqueuePatch(padId, sync, target);
 }
 
-// HTTP fallback used when the WS is CLOSED. Serialized like WS: only one
-// in-flight HTTP write per pad, tagged with a monotonic per-pad requestToken so
-// a stale response from a previous pad can't be applied to the new one (P1 #4).
+// HTTP fallback used when the WS is CLOSED or patch exceeds WS frame limit.
 async function httpFallback(padId, sync) {
   if (composing) return; // see pump() — never write mid-composition
   if (sync.inflight) return; // one in-flight at a time
-  const currentText = textarea().value;
+  const currentText = padId === state.currentPadId ? textarea().value : sync.lastSyncedText;
   const targetText = sync.pendingTarget ?? currentText;
   sync.pendingTarget = targetText;
   if (targetText === sync.lastSyncedText) return;
@@ -327,6 +363,7 @@ async function httpFallback(padId, sync) {
   const requestToken = ++sync.requestToken; // monotonic per-pad, never reset
   const baseVersion = sync.textVersion;
   sync.inflight = { kind: 'http', sentText: targetText, requestToken };
+  let shouldPump = false;
   try {
     const data = await updatePadText(padId, targetText, state.wsId, baseVersion);
     if (sync.inflight?.kind !== 'http' || sync.inflight.requestToken !== requestToken) return;
@@ -336,11 +373,16 @@ async function httpFallback(padId, sync) {
       sync.textVersion = Math.max(sync.textVersion, data?.textVersion || 0);
       sync.lastSyncedText = targetText;
     }
+    shouldPump = true;
   } catch (e) {
     if (e && e.status === 409 && e.data) {
       if (sync.inflight?.kind === 'http' && sync.inflight.requestToken === requestToken) {
         await mergeAndResync(targetText, e.data.text, e.data.textVersion, padId, sync, requestToken);
       }
+      shouldPump = true;
+    } else if (e && [400, 401, 403, 404, 413].includes(e.status)) {
+      console.warn('Non-retryable text sync error:', e);
+      showToast(e.message || '保存失败，请检查权限或内容长度', 'error');
     } else {
       console.warn('Failed to sync text:', e);
       enqueuePatch(padId, sync, targetText);
@@ -349,7 +391,7 @@ async function httpFallback(padId, sync) {
     if (sync.inflight?.kind === 'http' && sync.inflight.requestToken === requestToken) {
       sync.inflight = null;
     }
-    pump(padId);
+    if (shouldPump) pump(padId);
   }
 }
 
@@ -387,43 +429,49 @@ export function applyLoadedText(text, version, padId = state.currentPadId) {
     return;
   }
   sync.textVersion = Math.max(sync.textVersion, version || 0);
-  setEditorText(textarea(), target);
-  updateTextStats();
+  if (!sync.lastSyncedText && typeof text === 'string') {
+    sync.lastSyncedText = text;
+  }
+  if (padId === state.currentPadId) {
+    setEditorText(textarea(), target);
+    updateTextStats();
+  }
 }
 
 // --- Remote text merge ---
 
 function queueRemoteText(text, version, sync, force = false) {
-  if (version <= sync.textVersion) return;
-  sync.pendingRemoteState = { text, textVersion: version, force };
+  if (!force && version <= sync.textVersion) return;
+  const last = sync.pendingRemoteOps[sync.pendingRemoteOps.length - 1];
+  if (last && last.kind === 'text') {
+    sync.pendingRemoteOps[sync.pendingRemoteOps.length - 1] = { kind: 'text', text, version, force };
+  } else {
+    sync.pendingRemoteOps.push({ kind: 'text', text, version, force });
+  }
+}
+
+function applyRemoteTextNow(remoteText, version, force, padId, sync) {
+  if (!force && version <= sync.textVersion) return;
+  const hadLocal = sync.pendingTarget !== null
+    || !!sync.inflight
+    || (padId === state.currentPadId && textarea().value !== sync.lastSyncedText);
+  const merged = mergePendingTarget(remoteText, sync);
+  if (padId === state.currentPadId) applyTextState(merged, version, padId);
+  else sync.textVersion = Math.max(sync.textVersion, version);
+  sync.lastSyncedText = remoteText;
+  if (hadLocal) sync.pendingTarget = merged;
 }
 
 function applyPendingRemoteText(padId = state.currentPadId) {
   const sync = getPadSync(padId);
-  // Replay remote patches parked during the composition, in arrival order, so
-  // the shadow reflects each one before the next is applied. applyRemotePatchNow
-  // bypasses the seenOperations guard on purpose: the parked frame was never
-  // applied, and its id was deliberately not remembered at park time.
-  while (sync.pendingRemotePatches.length > 0) {
-    const parked = sync.pendingRemotePatches.shift();
-    applyRemotePatchNow(parked.patchText, parked.version, padId, parked.operationId);
+  while (sync.pendingRemoteOps.length > 0) {
+    const op = sync.pendingRemoteOps.shift();
+    if (op.kind === 'patch') {
+      applyRemotePatchNow(op.patchText, op.version, padId, op.operationId);
+    } else {
+      applyRemoteTextNow(op.text, op.version, op.force, padId, sync);
+    }
   }
-  if (!sync.pendingRemoteState) return;
-  // `force` is set when the body was deferred for a reason other than focus
-  // (an IME composition was in flight) — the shadow version may already have
-  // advanced past it, but the editor text still needs the update.
-  if (!sync.pendingRemoteState.force && sync.pendingRemoteState.textVersion <= sync.textVersion) {
-    sync.pendingRemoteState = null;
-    return;
-  }
-  // Preserve any local edits made while the editor was focused.
-  const remoteText = sync.pendingRemoteState.text;
-  const hadLocal = sync.pendingTarget !== null || !!sync.inflight || textarea().value !== sync.lastSyncedText;
-  const merged = mergePendingTarget(remoteText, sync);
-  applyTextState(merged, sync.pendingRemoteState.textVersion, padId);
-  sync.lastSyncedText = remoteText;
-  if (hadLocal) sync.pendingTarget = merged;
-  sync.pendingRemoteState = null;
   hideRemoteHint();
 }
 
@@ -450,13 +498,7 @@ export function applyRemoteText(text, version, padId = state.currentPadId, force
     showRemoteHint();
     return;
   }
-  // Apply the remote body visually, but keep the shadow authoritative. Any
-  // local edits preserved by the rebase must remain a diff to be sent later.
-  const hadLocal = sync.pendingTarget !== null || !!sync.inflight || textarea().value !== sync.lastSyncedText;
-  const merged = mergePendingTarget(text, sync);
-  applyTextState(merged, version, padId);
-  sync.lastSyncedText = text;
-  if (hadLocal) sync.pendingTarget = merged;
+  applyRemoteTextNow(text, version, force, padId, sync);
 }
 
 /**
@@ -470,7 +512,6 @@ export function applyRemotePatch(
   patchText,
   version,
   padId = state.currentPadId,
-  authoritativeText = null,
   operationId = null
 ) {
   const sync = getPadSync(padId);
@@ -478,16 +519,8 @@ export function applyRemotePatch(
   if (!operationId && version <= sync.textVersion) return;
   if (typeof window.diff_match_patch !== 'function') return;
   const ta = textarea();
-  // Never write `value` mid-IME-composition: doing so aborts the composition
-  // and discards the word the user is currently spelling out. Park the patch
-  // and replay it at compositionend — patch frames carry no body, so unlike
-  // text-update frames they must be parked as diffs, not as parked text.
-  // A queue, not a slot: the server broadcasts in application order, so
-  // replaying in arrival order keeps each diff anchored to the shadow the
-  // previous one produced. Dropping all but the last would lose the earlier
-  // edits AND leave the survivor diffed against a stale shadow.
   if (composing && document.activeElement === ta) {
-    sync.pendingRemotePatches.push({ patchText, version, operationId });
+    sync.pendingRemoteOps.push({ kind: 'patch', patchText, version, operationId });
     return;
   }
   applyRemotePatchNow(patchText, version, padId, operationId);
@@ -508,10 +541,7 @@ function applyRemotePatchNow(patchText, version, padId, operationId) {
   const [newText, results] = dmp.patch_apply(patches, sync.lastSyncedText);
   if (!Array.isArray(results) || results.some((r) => !r)) {
     console.warn('applyRemotePatch: patch failed to apply cleanly — resyncing from server');
-    // The HTTP snapshot carries every remote edit (the server has already
-    // applied them), so any still-parked diffs are superseded — applying
-    // them to the stale shadow would only produce garbage.
-    sync.pendingRemotePatches.length = 0;
+    sync.pendingRemoteOps.length = 0;
     loadPadContent();
     return;
   }
@@ -519,55 +549,61 @@ function applyRemotePatchNow(patchText, version, padId, operationId) {
   // window): rebase them onto the new remote text instead of discarding them.
   const hadLocal = sync.pendingTarget !== null || !!sync.inflight || ta.value !== sync.lastSyncedText;
   const mergedText = mergePendingTarget(newText, sync);
-  setEditorText(ta, mergedText);
+  if (padId === state.currentPadId) setEditorText(ta, mergedText);
   sync.textVersion = Math.max(sync.textVersion, version);
   // Shadow becomes the post-remote confirmed state; any surviving local delta
   // will be re-sent on the next send (currentText !== shadow).
   sync.lastSyncedText = newText;
   if (hadLocal) sync.pendingTarget = mergedText;
   if (operationId) rememberOperation(sync, operationId);
-  updateTextStats();
+  if (padId === state.currentPadId) updateTextStats();
 }
 
-/**
- * Server rejected our patch (concurrent conflict it couldn't merge, or
- * malformed patch). Reset shadow to the authoritative server text and rebuild
- * the offline queue as a single clean diff so the user's unsent edits are
- * re-sent rather than lost or double-applied. Does NOT clobber the editor with
- * the server text (the local edits are still in the textarea and will be
- * re-pushed).
- */
-export function applyPatchNack(text, version, padId = state.currentPadId) {
+export function applyPatchNack(text, version, padId = state.currentPadId, reason = null) {
   const sync = getPadSync(padId);
   if (version < sync.textVersion) return;
   const authoritative = text || '';
+  if (reason === 'text_too_long') {
+    sync.lastSyncedText = authoritative;
+    sync.textVersion = version;
+    sync.inflight = null;
+    sync.pendingTarget = null;
+    state.setPatchQueue([], padId);
+    showToast('内容已超过字数上限，未能保存完整更改', 'error');
+    return;
+  }
+
+  const ta = textarea();
+  const prevShadow = sync.lastSyncedText;
+  const localText = sync.pendingTarget
+    ?? sync.inflight?.sentText
+    ?? (padId === state.currentPadId ? ta.value : prevShadow);
+
+  let nextLocal = localText;
+  const dmp = getDmp();
+  if (dmp && localText !== prevShadow) {
+    try {
+      const localPatches = dmp.patch_make(prevShadow, localText);
+      const [merged, results] = dmp.patch_apply(localPatches, authoritative);
+      if (Array.isArray(results) && results.every(Boolean)) {
+        nextLocal = merged;
+      }
+    } catch {}
+  }
+
   sync.lastSyncedText = authoritative;
   sync.textVersion = version;
   sync.inflight = null;
-
-  const ta = textarea();
-  // A patch nack means the sender's base was incompatible with the server's
-  // current body. Replaying another patch against that body can fail again;
-  // use the conditional HTTP path so the server can atomically accept or merge
-  // the complete intended text at this authoritative version.
-  sync.pendingTarget = ta.value;
+  sync.pendingTarget = nextLocal;
   state.setPatchQueue([], padId);
+  if (padId === state.currentPadId && nextLocal !== ta.value) {
+    setEditorText(ta, nextLocal);
+  }
   const ws = state.ws;
   if (padId === state.currentPadId && ws && ws.readyState === WebSocket.OPEN && ws.padId === padId) {
     void httpFallback(padId, sync);
   } else {
-    const dmp = getDmp();
-    if (dmp && ta.value !== authoritative) {
-      const patches = dmp.patch_make(authoritative, ta.value);
-      const patchText = dmp.patch_toText(patches);
-      if (patchText) {
-        state.setPatchQueue([{
-          patchText,
-          sentText: ta.value,
-          operationId: `${clientInstanceId}:${padId}:${++patchSeq}`,
-        }], padId);
-      }
-    }
+    enqueuePatch(padId, sync, nextLocal, null, false);
   }
 }
 
@@ -598,8 +634,9 @@ function sendText() {
 
 export async function sendTextNow(padId = state.currentPadId) {
   state.sendTimeout = null;
+  if (padId == null || isReadOnly() || !findPad(padId)) return;
   const sync = getPadSync(padId);
-  const currentText = textarea().value;
+  const currentText = padId === state.currentPadId ? textarea().value : sync.lastSyncedText;
   // Record the latest intended text; the pipeline re-diffs shadow → target
   // once the in-flight op is acknowledged.
   const targetText = sync.pendingTarget ?? currentText;
@@ -635,6 +672,7 @@ async function mergeAndResync(localText, serverText, serverVersion, padId, sync,
   try {
     if (sync.inflight?.kind !== 'http' || sync.inflight.requestToken !== requestToken) return;
     const data = await updatePadText(padId, merged, state.wsId, serverVersion);
+    if (sync.inflight?.kind !== 'http' || sync.inflight.requestToken !== requestToken) return;
     sync.textVersion = Math.max(sync.textVersion, data?.textVersion || serverVersion || 0);
     sync.lastSyncedText = merged;
     sync.inflight = null;
@@ -644,8 +682,14 @@ async function mergeAndResync(localText, serverText, serverVersion, padId, sync,
   } catch (e) {
     // Couldn't persist the merge — at least adopt the server's text locally.
     console.warn('Failed to resync after conflict:', e);
+    if (sync.inflight?.kind === 'http' && sync.inflight.requestToken === requestToken) {
+      sync.inflight = null;
+    }
     sync.textVersion = Math.max(sync.textVersion, serverVersion || 0);
     sync.lastSyncedText = serverText;
+    if (e && [400, 401, 403, 404, 413].includes(e.status)) {
+      showToast(e.message || '保存冲突后同步失败', 'error');
+    }
   }
 }
 
@@ -653,7 +697,7 @@ async function mergeAndResync(localText, serverText, serverVersion, padId, sync,
 // items stay in localStorage until a WS is actually open (P1 #2).
 export function flushPatchQueue(padId = state.currentPadId) {
   const ws = state.ws;
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  if (padId == null || !ws || ws.readyState !== WebSocket.OPEN || ws.padId !== padId) return;
   pump(padId);
 }
 
@@ -764,6 +808,7 @@ function handleBeforeUnload() {
   const ws = state.ws;
   if (ws && ws.readyState === WebSocket.OPEN) return;
   const padId = state.currentPadId;
+  if (padId == null || isReadOnly() || !findPad(padId)) return;
   const sync = getPadSync(padId);
   const ta = textarea();
   if (!ta || ta.value === sync.lastSyncedText) return;
@@ -778,9 +823,9 @@ export function initTextSync() {
   if (applyHint) {
     applyHint.addEventListener('click', () => applyPendingRemoteText());
   }
-  ta.addEventListener('input', () => {
+  ta.addEventListener('input', (e) => {
     updateCurrentPadTitle(ta.value, state.currentPadId);
-    sendText();
+    if (!e.isComposing && !composing) sendText();
     scheduleTextStats();
   });
   // Selection changes refresh the "选中 N 字" counter; debounced so dragging
@@ -793,20 +838,22 @@ export function initTextSync() {
     applyPendingRemoteText();
   });
   ta.addEventListener('paste', handleImagePaste);
-  ta.addEventListener('compositionstart', () => { composing = true; });
+  ta.addEventListener('compositionstart', () => {
+    clearTimeout(compositionTimer);
+    compositionTimer = null;
+    composing = true;
+  });
   ta.addEventListener('compositionend', () => {
-    // The browser emits the committing `input` event right after this one, so
-    // let it land first: pendingTarget then holds the committed text and the
-    // rebase keeps both the local word and the remote edit.
-    setTimeout(endComposition, 0);
+    clearTimeout(compositionTimer);
+    compositionTimer = setTimeout(endComposition, 0);
   });
   window.addEventListener('beforeunload', handleBeforeUnload);
-  // Coming back from a background tab (mobile especially) can leave us holding
-  // a stale body after the socket silently died. Re-pull the snapshot unless
-  // the user has edits we have not flushed yet — those must not be clobbered.
+  window.addEventListener('pagehide', handleBeforeUnload);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') return;
     const padId = state.currentPadId;
+    if (padId == null || !findPad(padId)) return;
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
     const sync = getPadSync(padId);
     const hasPending = sync.pendingTarget !== null
       || !!sync.inflight

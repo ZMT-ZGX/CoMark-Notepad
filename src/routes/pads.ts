@@ -2,13 +2,16 @@
 
 import type { CoMarkWebSocket } from '../types';
 const express = require('express');
-const rateLimit = require('express-rate-limit');
-const { checkOrigin, requirePadUnlock, extractPadTokens } = require('../middlewares/security');
+const {
+  checkOrigin,
+  createRateLimiter,
+  requirePadUnlock,
+  extractPadTokens,
+} = require('../middlewares/security');
 const { isAdmin } = require('../middlewares/auth');
 const { requireWriteAccess } = require('../middlewares/writeAccess');
-const { safeClose } = require('../ws/close');
-const { BadRequestError } = require('../utils/errors');
-const { validate } = require('../middlewares/validate');
+const { closePadClients } = require('../ws/close');
+const { validate, parsePositiveIntId } = require('../middlewares/validate');
 const {
   UpdateTextSchema,
   SetPasswordSchema,
@@ -17,30 +20,18 @@ const {
   RenamePadSchema,
 } = require('../validators/pads');
 
-const writeLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 60,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many write requests.' },
-});
-
-const unlockLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 20,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many unlock attempts. Please try again later.' },
-});
-
-const publicPadCreateLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 5,
-  skip: (req: any) => !!req.userId,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many public pad creations.' },
-});
+const writeLimiter = createRateLimiter(60 * 1000, 60, 'Too many write requests.');
+const unlockLimiter = createRateLimiter(
+  15 * 60 * 1000,
+  20,
+  'Too many unlock attempts. Please try again later.'
+);
+const publicPadCreateLimiter = createRateLimiter(
+  15 * 60 * 1000,
+  5,
+  'Too many public pad creations.',
+  { skip: (req: any) => !!req.userId }
+);
 
 function createRouter(
   padService: any,
@@ -54,8 +45,7 @@ function createRouter(
   // Get pad content
   router.get('/:id', padUnlock, async (req: any, res: any, next: any) => {
     try {
-      const padId = Number(req.params.id);
-      if (!Number.isInteger(padId) || padId <= 0) throw BadRequestError('Invalid pad ID');
+      const padId = parsePositiveIntId(req.params.id);
       const pad = await padService.getPad(req.userId, padId);
       res.json({
         id: pad.id,
@@ -71,8 +61,7 @@ function createRouter(
   // Update pad text (PUT for normal sync; POST alias for navigator.sendBeacon)
   const updatePadText = async (req: any, res: any, next: any) => {
     try {
-      const padId = Number(req.params.id);
-      if (!Number.isInteger(padId) || padId <= 0) throw BadRequestError('Invalid pad ID');
+      const padId = parsePositiveIntId(req.params.id);
       const { text, _wsId, baseVersion } = req.body;
       const updated = await padService.updateText(
         req.userId,
@@ -142,8 +131,7 @@ function createRouter(
     validate(RenamePadSchema),
     async (req: any, res: any, next: any) => {
       try {
-        const padId = Number(req.params.id);
-        if (!Number.isInteger(padId) || padId <= 0) throw BadRequestError('Invalid pad ID');
+        const padId = parsePositiveIntId(req.params.id);
         res.json(await padService.renamePad(req.userId, isAdmin(req), padId, req.body.title));
       } catch (e) {
         next(e);
@@ -160,8 +148,7 @@ function createRouter(
     validate(SetPasswordSchema),
     async (req: any, res: any, next: any) => {
       try {
-        const padId = Number(req.params.id);
-        if (!Number.isInteger(padId) || padId <= 0) throw BadRequestError('Invalid pad ID');
+        const padId = parsePositiveIntId(req.params.id);
         // Match any of the comma-separated unlock tokens for THIS pad.
         const tokens = extractPadTokens(req);
         const unlockToken =
@@ -186,18 +173,12 @@ function createRouter(
   // Delete pad (owner/admin can delete even without unlock token)
   router.delete('/:id', checkOrigin, writeGate, async (req: any, res: any, next: any) => {
     try {
-      const padId = Number(req.params.id);
-      if (!Number.isInteger(padId) || padId <= 0) throw BadRequestError('Invalid pad ID');
+      const padId = parsePositiveIntId(req.params.id);
 
       const result = await padService.deletePad(req.userId, isAdmin(req), padId);
 
       // Disconnect AFTER successful deletion
-      const deletedClients = getPadClients(padId);
-      if (deletedClients) {
-        for (const ws of Array.from(deletedClients) as CoMarkWebSocket[]) {
-          safeClose(ws, 4404, 'Pad deleted');
-        }
-      }
+      closePadClients(getPadClients, padId, 4404, 'Pad deleted');
 
       res.json(result);
     } catch (e) {
@@ -213,10 +194,9 @@ function createRouter(
     validate(UnlockSchema),
     async (req: any, res: any, next: any) => {
       try {
-        const padId = Number(req.params.id);
-        if (!Number.isInteger(padId) || padId <= 0) throw BadRequestError('Invalid pad ID');
+        const padId = parsePositiveIntId(req.params.id);
         await padService.getPad(req.userId, padId); // access check
-        const result = await padService.unlockPad(padId, req.body.password);
+        const result = await padService.unlockPad(req.userId || null, padId, req.body.password);
         res.json(result);
       } catch (e) {
         next(e);
@@ -231,8 +211,7 @@ function createRouter(
   // Revision metadata list — never includes bodies.
   router.get('/:id/revisions', padUnlock, async (req: any, res: any, next: any) => {
     try {
-      const padId = Number(req.params.id);
-      if (!Number.isInteger(padId) || padId <= 0) throw BadRequestError('Invalid pad ID');
+      const padId = parsePositiveIntId(req.params.id);
       const revisions = await padService.listRevisions(req.userId, isAdmin(req), padId);
       res.json(revisions);
     } catch (e) {
@@ -243,11 +222,8 @@ function createRouter(
   // Single snapshot preview — full body of one revision (read-only).
   router.get('/:id/revisions/:rid', padUnlock, async (req: any, res: any, next: any) => {
     try {
-      const padId = Number(req.params.id);
-      const revisionId = Number(req.params.rid);
-      if (!Number.isInteger(padId) || padId <= 0) throw BadRequestError('Invalid pad ID');
-      if (!Number.isInteger(revisionId) || revisionId <= 0)
-        throw BadRequestError('Invalid revision ID');
+      const padId = parsePositiveIntId(req.params.id);
+      const revisionId = parsePositiveIntId(req.params.rid, 'revision ID');
       const revision = await padService.getRevision(req.userId, isAdmin(req), padId, revisionId);
       res.json(revision);
     } catch (e) {
@@ -265,11 +241,8 @@ function createRouter(
     validate(RevisionRestoreSchema),
     async (req: any, res: any, next: any) => {
       try {
-        const padId = Number(req.params.id);
-        const revisionId = Number(req.params.rid);
-        if (!Number.isInteger(padId) || padId <= 0) throw BadRequestError('Invalid pad ID');
-        if (!Number.isInteger(revisionId) || revisionId <= 0)
-          throw BadRequestError('Invalid revision ID');
+        const padId = parsePositiveIntId(req.params.id);
+        const revisionId = parsePositiveIntId(req.params.rid, 'revision ID');
         const { baseVersion, _wsId } = req.body;
         const result = await padService.restoreRevision(
           req.userId,

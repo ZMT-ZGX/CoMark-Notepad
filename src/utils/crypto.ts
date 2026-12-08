@@ -22,7 +22,7 @@ function signSessionToken(userId: string, expiresInDays?: number): string {
   return `${userId}.${ts}.${sig}`;
 }
 
-function verifySessionToken(token: string): string | null {
+function verifySessionTokenWithExpiry(token: string): { userId: string; expiresAt: number } | null {
   if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 3) return null;
@@ -38,7 +38,11 @@ function verifySessionToken(token: string): string | null {
   const sigBuf = Buffer.from(sig, 'utf8');
   const expectedBuf = Buffer.from(expected, 'utf8');
   if (sigBuf.length !== expectedBuf.length) return null;
-  return crypto.timingSafeEqual(sigBuf, expectedBuf) ? userId : null;
+  return crypto.timingSafeEqual(sigBuf, expectedBuf) ? { userId, expiresAt } : null;
+}
+
+function verifySessionToken(token: string): string | null {
+  return verifySessionTokenWithExpiry(token)?.userId ?? null;
 }
 
 function hashPassword(password: string): Promise<string | null> {
@@ -81,6 +85,7 @@ module.exports = {
   generateInviteToken,
   signSessionToken,
   verifySessionToken,
+  verifySessionTokenWithExpiry,
   hashPassword,
   verifyPassword,
 };

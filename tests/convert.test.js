@@ -4,9 +4,10 @@ const { Worker } = require('worker_threads');
 const AdmZip = require('adm-zip');
 const path = require('node:path');
 
+const { spawnServer, stopServer } = require('./helpers');
+
 const WORKER_PATH = path.join(__dirname, '..', 'convert-worker.js');
 
-// Spawn convert-worker.js and return the markdown result
 function runWorker(workerData, transferList) {
   return new Promise((resolve, reject) => {
     const worker = new Worker(WORKER_PATH, {
@@ -24,44 +25,151 @@ function runWorker(workerData, transferList) {
   });
 }
 
-// ── MIME / content sniffing ─────────────────────────────────────────────────
+function createMinimalPptx() {
+  const zip = new AdmZip();
+  zip.addFile(
+    '[Content_Types].xml',
+    Buffer.from(
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+        '<Default Extension="xml" ContentType="application/xml"/>' +
+        '<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>' +
+        '<Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>' +
+        '</Types>'
+    )
+  );
+  zip.addFile(
+    '_rels/.rels',
+    Buffer.from(
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>' +
+        '</Relationships>'
+    )
+  );
+  zip.addFile(
+    'ppt/presentation.xml',
+    Buffer.from(
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+        '<p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst>' +
+        '</p:presentation>'
+    )
+  );
+  zip.addFile(
+    'ppt/_rels/presentation.xml.rels',
+    Buffer.from(
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>' +
+        '</Relationships>'
+    )
+  );
+  const slideXml = [
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+    '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">',
+    '<p:cSld><p:spTree>',
+    '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>',
+    '<p:spPr/><p:txBody><a:p><a:r><a:t>Welcome Slide</a:t></a:r></a:p></p:txBody></p:sp>',
+    '<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="3" name="Table 1"/><p:nvPr/></p:nvGraphicFramePr>',
+    '<p:graphic><p:graphicData><a:tbl>',
+    '<a:tr><a:tc><a:txBody><a:p><a:r><a:t>Name</a:t></a:r></a:p></a:txBody></a:tc>',
+    '<a:tc><a:txBody><a:p><a:r><a:t>Age</a:t></a:r></a:p></a:txBody></a:tc></a:tr>',
+    '<a:tr><a:tc><a:txBody><a:p><a:r><a:t>Alice</a:t></a:r></a:p></a:txBody></a:tc>',
+    '<a:tc><a:txBody><a:p><a:r><a:t>30</a:t></a:r></a:p></a:txBody></a:tc></a:tr>',
+    '</a:tbl></p:graphicData></p:graphic></p:graphicFrame>',
+    '<p:sp><p:nvSpPr><p:cNvPr id="4" name="Body 1"/><p:nvPr/></p:nvSpPr>',
+    '<p:spPr/><p:txBody><a:p><a:r><a:t>Some body text here</a:t></a:r></a:p></p:txBody></p:sp>',
+    '</p:spTree></p:cSld></p:sld>',
+  ].join('');
+  zip.addFile('ppt/slides/slide1.xml', Buffer.from(slideXml));
+  return zip.toBuffer();
+}
 
-test('MIME sniff: JPEG with wrong extension (.bin) is detected as image', async () => {
-  // Minimal JPEG header (SOI + SOF0 + EOI) — valid enough for magic byte detection
-  // but too small for full image processing, so we expect a conversion error.
+function createMinimalXlsx() {
+  const zip = new AdmZip();
+  zip.addFile(
+    '[Content_Types].xml',
+    Buffer.from(
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+        '<Default Extension="xml" ContentType="application/xml"/>' +
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.worksheet+xml"/>' +
+        '</Types>'
+    )
+  );
+  zip.addFile(
+    '_rels/.rels',
+    Buffer.from(
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+        '</Relationships>'
+    )
+  );
+  zip.addFile(
+    'xl/workbook.xml',
+    Buffer.from(
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+        '<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>' +
+        '</workbook>'
+    )
+  );
+  zip.addFile(
+    'xl/_rels/workbook.xml.rels',
+    Buffer.from(
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
+        '</Relationships>'
+    )
+  );
+  zip.addFile(
+    'xl/worksheets/sheet1.xml',
+    Buffer.from(
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+        '<sheetData>' +
+        '<row r="1"><c r="A1" t="inlineStr"><is><t>ColA</t></is></c><c r="B1" t="inlineStr"><is><t>ColB</t></is></c></row>' +
+        '<row r="2"><c r="A2" t="inlineStr"><is><t>ok</t></is></c><c r="B2"><v>42</v></c></row>' +
+        '</sheetData>' +
+        '</worksheet>'
+    )
+  );
+  return zip.toBuffer();
+}
+
+test('MIME sniff: detects magic bytes, falls back to extension, and parses CSV', async () => {
   const jpegHeader = Buffer.from([
-    0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01,
-    0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xD9,
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+    0x00, 0x01, 0x00, 0x00, 0xff, 0xd9,
   ]);
   await assert.rejects(
-    () => runWorker({
-      buffer: jpegHeader,
-      ext: '.bin',
-      mimeType: 'application/octet-stream',
-      originalName: 'fake.bin',
-    }),
-    // The worker SHOULD try to parse as JPEG (not .bin/unknown),
-    // and fail on image processing rather than UNSUPPORTED_FILE_TYPE
+    () =>
+      runWorker({
+        buffer: jpegHeader,
+        ext: '.bin',
+        mimeType: 'application/octet-stream',
+        originalName: 'fake.bin',
+      }),
     (err) => err.message !== 'UNSUPPORTED_FILE_TYPE'
   );
-});
 
-test('MIME sniff: plain text with wrong extension (.pdf) falls back to extension', async () => {
-  // Content is plain text, not a real PDF.
-  // Magic byte check fails → falls back to extension '.pdf' → pdf-parse fails.
-  // This verifies the worker doesn't silently succeed on mismatched content.
   await assert.rejects(
-    () => runWorker({
-      buffer: Buffer.from('this is not a pdf at all'),
-      ext: '.pdf',
-      mimeType: 'application/pdf',
-      originalName: 'not-a-pdf.pdf',
-    }),
+    () =>
+      runWorker({
+        buffer: Buffer.from('this is not a pdf at all'),
+        ext: '.pdf',
+        mimeType: 'application/pdf',
+        originalName: 'not-a-pdf.pdf',
+      }),
     (err) => err.message.length > 0
   );
-});
 
-test('MIME sniff: CSV with correct extension converts to markdown table', async () => {
   const md = await runWorker({
     buffer: Buffer.from('name,age\nAlice,30\nBob,25'),
     ext: '.csv',
@@ -72,527 +180,283 @@ test('MIME sniff: CSV with correct extension converts to markdown table', async 
   assert.match(md, /\| Alice \| 30 \|/);
 });
 
-// ── CSV converter: BOM + blank-row policy (synced from markitdown#2303) ─────
-
-test('CSV: UTF-8 BOM is stripped from the header cell', async () => {
-  const md = await runWorker({
+test('CSV: strips BOM, handles blank rows cleanly, and rejects all-blank input', async () => {
+  const bomMd = await runWorker({
     buffer: Buffer.from([0xef, 0xbb, 0xbf, ...Buffer.from('name,age\nAlice,30\n')]),
     ext: '.csv',
     mimeType: 'text/csv',
     originalName: 'export.csv',
   });
-  assert.ok(!md.includes('\uFEFF'), 'BOM must not survive into the markdown');
-  assert.ok(md.startsWith('| name | age |'), 'first header cell must be clean');
-  assert.match(md, /\| Alice \| 30 \|/);
-});
+  assert.ok(!bomMd.includes('\uFEFF'), 'BOM must not survive into the markdown');
+  assert.ok(bomMd.startsWith('| name | age |'), 'first header cell must be clean');
+  assert.match(bomMd, /\| Alice \| 30 \|/);
 
-test('CSV: leading blank line does not destroy the table', async () => {
-  const md = await runWorker({
-    buffer: Buffer.from('\nname,age\nAlice,30\n'),
-    ext: '.csv',
-    mimeType: 'text/csv',
-    originalName: 'data.csv',
-  });
-  assert.equal(md, '| name | age |\n| --- | --- |\n| Alice | 30 |');
-});
+  for (const input of ['\nname,age\nAlice,30\n', 'name,age\nAlice,30\n\n\n']) {
+    assert.equal(
+      await runWorker({ buffer: Buffer.from(input), ext: '.csv', mimeType: 'text/csv', originalName: 'data.csv' }),
+      '| name | age |\n| --- | --- |\n| Alice | 30 |'
+    );
+  }
 
-test('CSV: trailing blank lines are skipped', async () => {
-  const md = await runWorker({
-    buffer: Buffer.from('name,age\nAlice,30\n\n\n'),
-    ext: '.csv',
-    mimeType: 'text/csv',
-    originalName: 'data.csv',
-  });
-  assert.equal(md, '| name | age |\n| --- | --- |\n| Alice | 30 |');
-});
-
-test('CSV: blank line right after the header is skipped, interior blanks kept', async () => {
-  // markitdown#2303 semantics: outer + header-adjacent blanks trimmed,
-  // INTERIOR blanks kept as empty table rows (they may be part of the data).
-  const md = await runWorker({
+  const interior = await runWorker({
     buffer: Buffer.from('name,age\n\nAlice,30\n\nBob,40\n'),
     ext: '.csv',
     mimeType: 'text/csv',
     originalName: 'data.csv',
   });
-  assert.equal(
-    md,
-    '| name | age |\n| --- | --- |\n| Alice | 30 |\n|  |  |\n| Bob | 40 |'
-  );
-});
+  assert.equal(interior, '| name | age |\n| --- | --- |\n| Alice | 30 |\n|  |  |\n| Bob | 40 |');
 
-test('CSV: all-blank input converts to empty markdown (worker reports empty result)', async () => {
   await assert.rejects(
-    () => runWorker({
-      buffer: Buffer.from('\n\n\n'),
-      ext: '.csv',
-      mimeType: 'text/csv',
-      originalName: 'data.csv',
-    }),
+    () =>
+      runWorker({
+        buffer: Buffer.from('\n\n\n'),
+        ext: '.csv',
+        mimeType: 'text/csv',
+        originalName: 'data.csv',
+      }),
     /Conversion returned empty result/
   );
 });
 
-test('CSV: parses CR-only line endings (markitdown#2412)', async () => {
-  const md = await runWorker({
-    buffer: Buffer.from('a,b\r1,2\r3,4'),
-    ext: '.csv',
-    mimeType: 'text/csv',
-    originalName: 'cr-only.csv',
-  });
-  assert.equal(md, '| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |');
-});
-
-test('CSV: preserves all columns by matching the widest row (markitdown#2430)', async () => {
-  const md = await runWorker({
-    buffer: Buffer.from('a,b\n1,2,3,4\n'),
-    ext: '.csv',
-    mimeType: 'text/csv',
-    originalName: 'wide.csv',
-  });
-  assert.equal(md, '| a | b |  |  |\n| --- | --- | --- | --- |\n| 1 | 2 | 3 | 4 |');
-});
-
-test('CSV: escapes backslashes preceding pipe characters (markitdown#2464)', async () => {
-  const md = await runWorker({
-    buffer: Buffer.from('col\n"a\\|b"\n"a\\\\|b"\n'),
-    ext: '.csv',
-    mimeType: 'text/csv',
-    originalName: 'pipes.csv',
-  });
-  assert.equal(md, '| col |\n| --- |\n| a\\\\\\|b |\n| a\\\\\\\\\\|b |');
+test('CSV: MarkItDown parity (CR-only #2412, wide rows #2430, pipe escapes #2464)', async () => {
+  assert.equal(
+    await runWorker({
+      buffer: Buffer.from('a,b\r1,2\r3,4'),
+      ext: '.csv',
+      mimeType: 'text/csv',
+      originalName: 'cr-only.csv',
+    }),
+    '| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |'
+  );
+  assert.equal(
+    await runWorker({
+      buffer: Buffer.from('a,b\n1,2,3,4\n'),
+      ext: '.csv',
+      mimeType: 'text/csv',
+      originalName: 'wide.csv',
+    }),
+    '| a | b |  |  |\n| --- | --- | --- | --- |\n| 1 | 2 | 3 | 4 |'
+  );
+  assert.equal(
+    await runWorker({
+      buffer: Buffer.from('col\n"a\\|b"\n"a\\\\|b"\n'),
+      ext: '.csv',
+      mimeType: 'text/csv',
+      originalName: 'pipes.csv',
+    }),
+    '| col |\n| --- |\n| a\\\\\\|b |\n| a\\\\\\\\\\|b |'
+  );
 });
 
 test('unsupported type returns error', async () => {
   await assert.rejects(
-    () => runWorker({
-      buffer: Buffer.from('binary data'),
-      ext: '.exe',
-      mimeType: 'application/x-msdownload',
-      originalName: 'app.exe',
-    }),
+    () =>
+      runWorker({
+        buffer: Buffer.from('binary data'),
+        ext: '.exe',
+        mimeType: 'application/x-msdownload',
+        originalName: 'app.exe',
+      }),
     /UNSUPPORTED_FILE_TYPE/
   );
 });
 
-// ── HTML security ───────────────────────────────────────────────────────────
-
-test('HTML: strips <script> and preserves safe content', async () => {
-  const html = '<p>safe paragraph</p><script>var evil = "xss"</script><p>also safe</p>';
-  const md = await runWorker({
-    buffer: Buffer.from(html),
+test('HTML security: strips dangerous tags and blocks unsafe link/image protocols', async () => {
+  const stripped = await runWorker({
+    buffer: Buffer.from(
+      '<p>safe paragraph</p><script>var evil = "xss"</script><style>body { background: red }</style>' +
+        '<iframe src="evil.com"></iframe><noscript>enable js</noscript><p>also safe</p>'
+    ),
     ext: '.html',
     mimeType: 'text/html',
     originalName: 'page.html',
   });
-  assert.ok(md.includes('safe paragraph'), 'Should preserve safe text');
-  assert.ok(md.includes('also safe'), 'Should preserve sibling content');
-  assert.ok(!md.includes('evil'), 'Should strip script content');
-  assert.ok(!md.includes('var '), 'Should strip script code');
-});
+  assert.ok(stripped.includes('safe paragraph'));
+  assert.ok(stripped.includes('also safe'));
+  for (const bad of ['evil', 'var ', 'background', 'evil.com', 'enable js']) {
+    assert.ok(!stripped.includes(bad), `Should strip: ${bad}`);
+  }
 
-test('HTML: strips <style>, <iframe>, <noscript>', async () => {
-  const html = [
-    '<p>content</p>',
-    '<style>body { background: red }</style>',
-    '<iframe src="evil.com"></iframe>',
-    '<noscript>enable js</noscript>',
-    '<p>more content</p>',
-  ].join('');
-  const md = await runWorker({
-    buffer: Buffer.from(html),
-    ext: '.html',
-    mimeType: 'text/html',
-    originalName: 'page.html',
-  });
-  assert.ok(md.includes('content'), 'Should keep safe text');
-  assert.ok(!md.includes('background'), 'Should strip style content');
-  assert.ok(!md.includes('evil.com'), 'Should strip iframe');
-  assert.ok(!md.includes('enable js'), 'Should strip noscript');
-});
-
-test('HTML: blocks javascript: and data: links', async () => {
-  const html = [
-    '<a href="javascript:alert(1)">click me</a>',
-    '<a href="data:text/html,<h1>xss</h1>">data link</a>',
-    '<a href="vbscript:msgbox(1)">vb link</a>',
-    '<a href="https://example.com">safe link</a>',
-  ].join('');
-  const md = await runWorker({
-    buffer: Buffer.from(html),
+  const linksMd = await runWorker({
+    buffer: Buffer.from(
+      '<a href="javascript:alert(1)">click me</a><a href="data:text/html,<h1>xss</h1>">data link</a>' +
+        '<a href="vbscript:msgbox(1)">vb link</a><a href="https://example.com">safe link</a>'
+    ),
     ext: '.html',
     mimeType: 'text/html',
     originalName: 'links.html',
   });
-  assert.ok(!md.includes('javascript:'), 'Should block javascript: protocol');
-  assert.ok(!md.includes('data:text'), 'Should block data: URI');
-  assert.ok(!md.includes('vbscript:'), 'Should block vbscript: protocol');
-  assert.ok(md.includes('https://example.com'), 'Should preserve safe links');
-  assert.ok(md.includes('safe link'), 'Should preserve link text');
-});
+  assert.ok(!linksMd.includes('javascript:'));
+  assert.ok(!linksMd.includes('data:text'));
+  assert.ok(!linksMd.includes('vbscript:'));
+  assert.ok(linksMd.includes('https://example.com'));
+  assert.ok(linksMd.includes('safe link'));
 
-test('HTML: blocks javascript: and data: in images', async () => {
-  const html = [
-    '<img src="javascript:alert(1)" alt="bad img">',
-    '<img src="data:image/png;base64,iVBOR" alt="data img">',
-    '<img src="https://example.com/photo.jpg" alt="good img">',
-  ].join('');
-  const md = await runWorker({
-    buffer: Buffer.from(html),
+  const imgMd = await runWorker({
+    buffer: Buffer.from(
+      '<img src="javascript:alert(1)" alt="bad img"><img src="data:image/png;base64,iVBOR" alt="data img">' +
+        '<img src="https://example.com/photo.jpg" alt="good img">'
+    ),
     ext: '.html',
     mimeType: 'text/html',
     originalName: 'images.html',
   });
-  assert.ok(!md.includes('javascript:'), 'Should block js in img src');
-  assert.ok(!md.includes('base64'), 'Should block data URI in img');
-  assert.ok(md.includes('https://example.com/photo.jpg'), 'Should preserve safe images');
+  assert.ok(!imgMd.includes('javascript:'));
+  assert.ok(!imgMd.includes('base64'));
+  assert.ok(imgMd.includes('https://example.com/photo.jpg'));
 });
 
-test('HTML: converts checkboxes to markdown syntax', async () => {
-  const html = '<ul><li><input type="checkbox" checked> Done</li><li><input type="checkbox"> Todo</li></ul>';
-  const md = await runWorker({
-    buffer: Buffer.from(html),
+test('HTML: converts checkboxes, normalizes whitespace, prefers data-src (#2417), keeps strikethrough (#2342)', async () => {
+  const todoMd = await runWorker({
+    buffer: Buffer.from('<ul><li><input type="checkbox" checked> Done</li><li><input type="checkbox"> Todo</li></ul>'),
     ext: '.html',
     mimeType: 'text/html',
     originalName: 'todo.html',
   });
-  assert.ok(md.includes('[x]'), 'Should convert checked checkbox');
-  assert.ok(md.includes('[ ]'), 'Should convert unchecked checkbox');
-});
+  assert.ok(todoMd.includes('[x]'));
+  assert.ok(todoMd.includes('[ ]'));
 
-test('HTML: normalizes trailing whitespace and blank lines', async () => {
-  const html = '<p>line1</p>\n\n\n\n\n<p>line2</p>';
-  const md = await runWorker({
-    buffer: Buffer.from(html),
+  const normMd = await runWorker({
+    buffer: Buffer.from('<p>line1</p>\n\n\n\n\n<p>line2</p>'),
     ext: '.html',
     mimeType: 'text/html',
     originalName: 'normalize.html',
   });
-  // Should not have more than 2 consecutive newlines
-  assert.ok(!md.includes('\n\n\n'), 'Should collapse excessive blank lines');
-});
+  assert.ok(!normMd.includes('\n\n\n'));
 
-test('HTML: prefers data-src over placeholder data URI in img src (markitdown#2417)', async () => {
-  const html = [
-    '<img src="data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==" data-src="https://example.com/real.png" alt="lazy">',
-    '<img src="data:image/gif;base64,R0lGOD==" data-src="javascript:alert(1)" alt="blocked">',
-  ].join('');
-  const md = await runWorker({
-    buffer: Buffer.from(html),
+  const lazyMd = await runWorker({
+    buffer: Buffer.from(
+      '<img src="data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==" data-src="https://example.com/real.png" alt="lazy">' +
+        '<img src="data:image/gif;base64,R0lGOD==" data-src="javascript:alert(1)" alt="blocked">'
+    ),
     ext: '.html',
     mimeType: 'text/html',
     originalName: 'lazy.html',
   });
-  assert.ok(md.includes('![lazy](https://example.com/real.png)'), 'Should prefer data-src over data: placeholder');
-  assert.ok(!md.includes('javascript:'), 'Should still block unsafe data-src schemes');
-});
+  assert.ok(lazyMd.includes('![lazy](https://example.com/real.png)'));
+  assert.ok(!lazyMd.includes('javascript:'));
 
-test('HTML: preserves strikethrough from <strike> and CSS line-through (markitdown#2342)', async () => {
-  const html = '<p><strike>old</strike> and <span style="text-decoration: line-through">gone</span></p>';
-  const md = await runWorker({
-    buffer: Buffer.from(html),
+  const strikeMd = await runWorker({
+    buffer: Buffer.from('<p><strike>old</strike> and <span style="text-decoration: line-through">gone</span></p>'),
     ext: '.html',
     mimeType: 'text/html',
     originalName: 'strike.html',
   });
-  assert.ok(md.includes('~~old~~'), `Expected ~~old~~ in: ${md}`);
-  assert.ok(md.includes('~~gone~~'), `Expected ~~gone~~ in: ${md}`);
+  assert.ok(strikeMd.includes('~~old~~'));
+  assert.ok(strikeMd.includes('~~gone~~'));
 });
 
-// ── PPTX ────────────────────────────────────────────────────────────────────
-
-function createMinimalPptx() {
-  const zip = new AdmZip();
-
-  zip.addFile('[Content_Types].xml', Buffer.from(
-    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
-    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
-    '<Default Extension="xml" ContentType="application/xml"/>' +
-    '<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>' +
-    '<Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>' +
-    '</Types>'
-  ));
-
-  zip.addFile('_rels/.rels', Buffer.from(
-    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>' +
-    '</Relationships>'
-  ));
-
-  zip.addFile('ppt/presentation.xml', Buffer.from(
-    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-    '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
-    '<p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst>' +
-    '</p:presentation>'
-  ));
-
-  zip.addFile('ppt/_rels/presentation.xml.rels', Buffer.from(
-    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-    '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>' +
-    '</Relationships>'
-  ));
-
-  // Slide 1: title + table + body text
-  const slideXml = [
-    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
-    '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">',
-    '<p:cSld><p:spTree>',
-    // Title shape
-    '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>',
-    '<p:spPr/><p:txBody><a:p><a:r><a:t>Welcome Slide</a:t></a:r></a:p></p:txBody></p:sp>',
-    // Graphic frame with table
-    '<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="3" name="Table 1"/><p:nvPr/></p:nvGraphicFramePr>',
-    '<p:graphic><p:graphicData><a:tbl>',
-    '<a:tr><a:tc><a:txBody><a:p><a:r><a:t>Name</a:t></a:r></a:p></a:txBody></a:tc>',
-    '<a:tc><a:txBody><a:p><a:r><a:t>Age</a:t></a:r></a:p></a:txBody></a:tc></a:tr>',
-    '<a:tr><a:tc><a:txBody><a:p><a:r><a:t>Alice</a:t></a:r></a:p></a:txBody></a:tc>',
-    '<a:tc><a:txBody><a:p><a:r><a:t>30</a:t></a:r></a:p></a:txBody></a:tc></a:tr>',
-    '</a:tbl></p:graphicData></p:graphic></p:graphicFrame>',
-    // Body text shape
-    '<p:sp><p:nvSpPr><p:cNvPr id="4" name="Body 1"/><p:nvPr/></p:nvSpPr>',
-    '<p:spPr/><p:txBody><a:p><a:r><a:t>Some body text here</a:t></a:r></a:p></p:txBody></p:sp>',
-    '</p:spTree></p:cSld></p:sld>',
-  ].join('');
-  zip.addFile('ppt/slides/slide1.xml', Buffer.from(slideXml));
-
-  return zip.toBuffer();
-}
-
-test('PPTX: extracts title, table, and body text', async () => {
-  const pptxBuffer = createMinimalPptx();
-  const md = await runWorker({
-    buffer: pptxBuffer,
-    ext: '.pptx',
-    mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-    originalName: 'test.pptx',
-  });
-
-  // Title should be rendered as heading
-  assert.ok(md.includes('Welcome Slide'), 'Should extract slide title');
-  assert.ok(md.includes('## Welcome Slide'), 'Title should use heading syntax');
-
-  // Table should be converted to markdown table
-  assert.match(md, /\| Name \| Age \|/, 'Should convert table header');
-  assert.match(md, /\| Alice \| 30 \|/, 'Should convert table body');
-
-  // Body text should appear
-  assert.ok(md.includes('Some body text here'), 'Should extract body text');
-});
-
-test('PPTX: extracts notes from notesSlide', async () => {
+test('PPTX: extracts title/table/body/notes, omits empty meta (#2442/#2427), rejects empty slides', async () => {
   const zip = new AdmZip(createMinimalPptx());
-
-  // Add a notes slide
-  zip.addFile('ppt/notesSlides/notesSlide1.xml', Buffer.from([
-    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
-    '<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">',
-    '<p:cSld><p:spTree>',
-    '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Notes"/><p:nvPr/></p:nvSpPr>',
-    '<p:spPr/><p:txBody><a:p><a:r><a:t>Speaker notes content</a:t></a:r></a:p></p:txBody></p:sp>',
-    '</p:spTree></p:cSld></p:notes>',
-  ].join('')));
-
+  zip.addFile(
+    'ppt/notesSlides/notesSlide1.xml',
+    Buffer.from(
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' +
+        '<p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Notes"/><p:nvPr/></p:nvSpPr>' +
+        '<p:spPr/><p:txBody><a:p><a:r><a:t>Speaker notes content</a:t></a:r></a:p></p:txBody></p:sp>' +
+        '</p:spTree></p:cSld></p:notes>'
+    )
+  );
   const md = await runWorker({
     buffer: zip.toBuffer(),
     ext: '.pptx',
     mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
     originalName: 'notes.pptx',
   });
+  assert.ok(md.includes('## Welcome Slide'));
+  assert.match(md, /\| Name \| Age \|/);
+  assert.match(md, /\| Alice \| 30 \|/);
+  assert.ok(md.includes('Some body text here'));
+  assert.ok(md.includes('Speaker notes content'));
+  assert.ok(md.includes('**Notes:**'));
 
-  assert.ok(md.includes('Speaker notes content'), 'Should extract notes text');
-  assert.ok(md.includes('**Notes:**'), 'Should label notes section');
-});
-
-test('PPTX: no slides throws error', async () => {
-  const zip = new AdmZip();
-  zip.addFile('not-a-pptx.txt', Buffer.from('hello'));
-  await assert.rejects(
-    () => runWorker({
-      buffer: zip.toBuffer(),
-      ext: '.pptx',
-      mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-      originalName: 'empty.pptx',
-    }),
-    /No slide content found/
-  );
-});
-
-test('PPTX: omits empty title heading and empty notes section (markitdown#2442, #2427)', async () => {
-  const zip = new AdmZip();
-  zip.addFile(
+  const emptyMetaZip = new AdmZip();
+  emptyMetaZip.addFile(
     'ppt/slides/slide1.xml',
     Buffer.from(
-      '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" ' +
-      'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' +
-      '<p:cSld><p:spTree>' +
-      '<p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>   </a:t></a:r></a:p></p:txBody></p:sp>' +
-      '<p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:t>Slide body</a:t></a:r></a:p></p:txBody></p:sp>' +
-      '</p:spTree></p:cSld></p:sld>'
+      '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' +
+        '<p:cSld><p:spTree>' +
+        '<p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>   </a:t></a:r></a:p></p:txBody></p:sp>' +
+        '<p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:t>Slide body</a:t></a:r></a:p></p:txBody></p:sp>' +
+        '</p:spTree></p:cSld></p:sld>'
     )
   );
-  zip.addFile(
+  emptyMetaZip.addFile(
     'ppt/notesSlides/notesSlide1.xml',
     Buffer.from(
-      '<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" ' +
-      'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' +
-      '<p:cSld><p:spTree>' +
-      '<p:sp><p:nvSpPr><p:nvPr><p:ph type="sldImg"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Slide 1</a:t></a:r></a:p></p:txBody></p:sp>' +
-      '<p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:t>1</a:t></a:r></a:p></p:txBody></p:sp>' +
-      '</p:spTree></p:cSld></p:notes>'
+      '<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' +
+        '<p:cSld><p:spTree>' +
+        '<p:sp><p:nvSpPr><p:nvPr><p:ph type="sldImg"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Slide 1</a:t></a:r></a:p></p:txBody></p:sp>' +
+        '<p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:t>1</a:t></a:r></a:p></p:txBody></p:sp>' +
+        '</p:spTree></p:cSld></p:notes>'
     )
   );
-  const md = await runWorker({
-    buffer: zip.toBuffer(),
+  const metaMd = await runWorker({
+    buffer: emptyMetaZip.toBuffer(),
     ext: '.pptx',
     mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
     originalName: 'empty-meta.pptx',
   });
-  assert.ok(md.includes('<!-- Slide 1 -->'), 'Should fall back to slide comment when title is blank');
-  assert.ok(!md.includes('## '), 'Should not emit empty heading');
-  assert.ok(!md.includes('Notes:'), 'Should not emit empty Notes section');
+  assert.ok(metaMd.includes('<!-- Slide 1 -->'));
+  assert.ok(!metaMd.includes('## '));
+  assert.ok(!metaMd.includes('Notes:'));
+
+  const noSlides = new AdmZip();
+  noSlides.addFile('not-a-pptx.txt', Buffer.from('hello'));
+  await assert.rejects(
+    () =>
+      runWorker({
+        buffer: noSlides.toBuffer(),
+        ext: '.pptx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        originalName: 'empty.pptx',
+      }),
+    /No slide content found/
+  );
 });
 
-test('Worker transferList: zero-copy handoff detaches standalone buffer without breaking conversion', async () => {
+test('Worker transferList & PNG dimensions: zero-copy handoff and image metadata output', async () => {
   const payload = 'k,v\n' + 'x,1\n'.repeat(8000);
   const bytes = Buffer.byteLength(payload, 'utf8');
   const ab = new ArrayBuffer(bytes);
   const buf = Buffer.from(ab);
   buf.write(payload, 0, 'utf8');
-  const md = await runWorker(
+  const csvMd = await runWorker(
     { buffer: buf, ext: '.csv', mimeType: 'text/csv', originalName: 'large.csv' },
     [ab]
   );
   assert.equal(ab.byteLength, 0, 'ArrayBuffer should be detached after zero-copy transfer');
-  assert.ok(md.startsWith('| k | v |'), 'Converted markdown should remain intact');
-});
+  assert.ok(csvMd.startsWith('| k | v |'));
 
-// ── Image ───────────────────────────────────────────────────────────────────
-
-test('Image: PNG basic conversion outputs dimensions', async () => {
-  // Minimal 1x1 red PNG (hand-crafted, valid checksums)
   const pngBuffer = Buffer.from(
     '89504e470d0a1a0a0000000d49484452000000010000000108020000009001' +
-    '2e00000000c4944415408d763f8cf00000002000160e227cf000000004945' +
-    '4e44ae426082',
+      '2e00000000c4944415408d763f8cf00000002000160e227cf0000000049454e44ae426082',
     'hex'
   );
-  const md = await runWorker({
+  const pngMd = await runWorker({
     buffer: pngBuffer,
     ext: '.png',
     mimeType: 'image/png',
     originalName: 'test.png',
   });
-  assert.ok(md.includes('1 x 1'), 'Should output image dimensions');
-  assert.ok(md.includes('png'), 'Should output MIME type');
+  assert.ok(pngMd.includes('1 x 1'));
+  assert.ok(pngMd.includes('png'));
 });
 
-// ── Capabilities API (integration test) ─────────────────────────────────────
-
-test('capabilities API returns conversion info', async () => {
-  const { spawn } = require('child_process');
-  const fs = require('fs');
-  const os = require('os');
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'convert-cap-'));
-  const server = await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [require.resolve('tsx/cli'), 'src/server.ts'], {
-      cwd: path.join(__dirname, '..'),
-      env: { ...process.env, PORT: '0', DATA_DIR: dataDir },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let stdout = '';
-    const timeout = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('timeout')); }, 5000);
-    child.stdout.on('data', (chunk) => {
-      stdout += chunk;
-      const m = stdout.match(/Local:\s+http:\/\/localhost:(\d+)/);
-      if (m) { clearTimeout(timeout); resolve({ child, dataDir, baseUrl: `http://127.0.0.1:${m[1]}` }); }
-    });
-  });
-  try {
-    const res = await fetch(`${server.baseUrl}/api/convert/capabilities`);
-    assert.equal(res.status, 200);
-    const data = await res.json();
-    assert.ok(Array.isArray(data.extensions), 'Should have extensions array');
-    assert.ok(data.extensions.includes('pdf'), 'Should include pdf');
-    assert.ok(data.extensions.includes('pptx'), 'Should include pptx');
-    assert.ok(data.extensions.includes('jpg'), 'Should include jpg');
-    assert.ok(typeof data.maxBytes === 'number', 'Should have maxBytes');
-    assert.ok(typeof data.features === 'object', 'Should have features');
-  } finally {
-    await new Promise(r => {
-      if (server.child.exitCode !== null) return r();
-      const t = setTimeout(() => server.child.kill('SIGKILL'), 1000);
-      server.child.once('exit', () => { clearTimeout(t); r(); });
-      server.child.kill('SIGINT');
-    });
-    fs.rmSync(server.dataDir, { recursive: true, force: true });
-  }
-});
-
-// ── ZIP Bomb / Parser-Differential Hardening ────────────────────────────────
-
-function createMinimalXlsx() {
-  const zip = new AdmZip();
-  zip.addFile('[Content_Types].xml', Buffer.from(
-    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
-    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
-    '<Default Extension="xml" ContentType="application/xml"/>' +
-    '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
-    '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.worksheet+xml"/>' +
-    '</Types>'
-  ));
-  zip.addFile('_rels/.rels', Buffer.from(
-    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
-    '</Relationships>'
-  ));
-  zip.addFile('xl/workbook.xml', Buffer.from(
-    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-    '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
-    '<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>' +
-    '</workbook>'
-  ));
-  zip.addFile('xl/_rels/workbook.xml.rels', Buffer.from(
-    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
-    '</Relationships>'
-  ));
-  zip.addFile('xl/worksheets/sheet1.xml', Buffer.from(
-    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
-    '<sheetData>' +
-    '<row r="1"><c r="A1" t="inlineStr"><is><t>ColA</t></is></c><c r="B1" t="inlineStr"><is><t>ColB</t></is></c></row>' +
-    '<row r="2"><c r="A2" t="inlineStr"><is><t>ok</t></is></c><c r="B2"><v>42</v></c></row>' +
-    '</sheetData>' +
-    '</worksheet>'
-  ));
-  return zip.toBuffer();
-}
-
-test('XLSX: sanitizeArchive strips unindexed hidden local file header claiming 2GB', async () => {
+test('XLSX: strips unindexed 2GB local header and rejects forged zero-compressed entry', async () => {
   const cleanBuf = createMinimalXlsx();
-  // Build an unindexed local file header claiming 0x7fffffff uncompressed bytes.
   const fakeName = Buffer.from('xl/worksheets/sheet_bomb.xml', 'utf8');
   const fakeData = Buffer.from('<bad/>', 'utf8');
   const fakeLfh = Buffer.alloc(30 + fakeName.length + fakeData.length);
   fakeLfh.writeUInt32LE(0x04034b50, 0);
   fakeLfh.writeUInt16LE(20, 4);
-  fakeLfh.writeUInt16LE(0, 6);
-  fakeLfh.writeUInt16LE(0, 8); // stored
-  fakeLfh.writeUInt32LE(0, 14);
-  fakeLfh.writeUInt32LE(fakeData.length, 18); // compressedSize
-  fakeLfh.writeUInt32LE(0x7fffffff, 22); // forged 2GB uncompressedSize
+  fakeLfh.writeUInt32LE(fakeData.length, 18);
+  fakeLfh.writeUInt32LE(0x7fffffff, 22);
   fakeLfh.writeUInt16LE(fakeName.length, 26);
-  fakeLfh.writeUInt16LE(0, 28);
   fakeName.copy(fakeLfh, 30);
   fakeData.copy(fakeLfh, 30 + fakeName.length);
 
-  // Shift central directory offsets & EOCD CD offset by fakeLfh.length so adm-zip reads cleanly.
   const combined = Buffer.concat([fakeLfh, cleanBuf]);
   const eocdOff = combined.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
   assert.ok(eocdOff > 0);
@@ -602,12 +466,12 @@ test('XLSX: sanitizeArchive strips unindexed hidden local file header claiming 2
   const cdCount = combined.readUInt16LE(eocdOff + 10);
   for (let i = 0; i < cdCount; i++) {
     assert.equal(combined.readUInt32LE(ptr), 0x02014b50);
-    const lfhOff = combined.readUInt32LE(ptr + 42);
-    combined.writeUInt32LE(lfhOff + fakeLfh.length, ptr + 42);
-    const nLen = combined.readUInt16LE(ptr + 28);
-    const xLen = combined.readUInt16LE(ptr + 30);
-    const cLen = combined.readUInt16LE(ptr + 32);
-    ptr += 46 + nLen + xLen + cLen;
+    combined.writeUInt32LE(combined.readUInt32LE(ptr + 42) + fakeLfh.length, ptr + 42);
+    ptr +=
+      46 +
+      combined.readUInt16LE(ptr + 28) +
+      combined.readUInt16LE(ptr + 30) +
+      combined.readUInt16LE(ptr + 32);
   }
 
   const md = await runWorker({
@@ -618,22 +482,73 @@ test('XLSX: sanitizeArchive strips unindexed hidden local file header claiming 2
   });
   assert.match(md, /\| ColA \| ColB \|/);
   assert.match(md, /\| ok \| 42 \|/);
-});
 
-test('XLSX: rejects archive claiming zero compressedSize with non-zero uncompressedSize', async () => {
-  const buf = Buffer.from(createMinimalXlsx());
-  const eocdOff = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
-  const cdOffset = buf.readUInt32LE(eocdOff + 16);
-  buf.writeUInt32LE(0, cdOffset + 20); // compressedSize = 0
-  buf.writeUInt32LE(1024, cdOffset + 24); // uncompressedSize = 1024
-
+  const badBuf = Buffer.from(cleanBuf);
+  const badEocd = badBuf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  const badCd = badBuf.readUInt32LE(badEocd + 16);
+  badBuf.writeUInt32LE(0, badCd + 20);
+  badBuf.writeUInt32LE(1024, badCd + 24);
   await assert.rejects(
-    () => runWorker({
-      buffer: buf,
-      ext: '.xlsx',
-      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      originalName: 'forged-cd.xlsx',
-    }),
+    () =>
+      runWorker({
+        buffer: badBuf,
+        ext: '.xlsx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        originalName: 'forged-cd.xlsx',
+      }),
     (err) => err && /entry declares bytes with zero compressed length/.test(err.message)
   );
+});
+
+test('Worker hardening: rejects sparse XLSX coordinate bombs, blocks unsafe HTML links, fences triple backticks', async () => {
+  const sparseZip = new AdmZip(createMinimalXlsx());
+  sparseZip.updateFile(
+    'xl/worksheets/sheet1.xml',
+    Buffer.from(
+      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+        '<dimension ref="A1:XFD1048576"/>' +
+        '<sheetData><row r="1048576"><c r="XFD1048576" t="inlineStr"><is><t>boom</t></is></c></row></sheetData>' +
+        '</worksheet>'
+    )
+  );
+  await assert.rejects(
+    () =>
+      runWorker({
+        buffer: sparseZip.toBuffer(),
+        ext: '.xlsx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        originalName: 'sparse-bomb.xlsx',
+      }),
+    (err) => err && /worksheet|dimension|coordinate|column|row/i.test(err.message)
+  );
+
+  const htmlMd = await runWorker({
+    buffer: Buffer.from(
+      '<p><a href="javascript:alert(1)">bad</a> <a href="https://example.com">ok</a></p>' +
+        '<pre><code>```js\nconsole.log(1)\n```</code></pre>'
+    ),
+    ext: '.html',
+    mimeType: 'text/html',
+    originalName: 'hardened.html',
+  });
+  assert.ok(!htmlMd.includes('javascript:'));
+  assert.ok(htmlMd.includes('https://example.com'));
+  assert.ok(htmlMd.includes('````'));
+});
+
+test('capabilities API returns conversion info', async () => {
+  const server = await spawnServer({}, { label: 'convert-cap' });
+  try {
+    const res = await fetch(`${server.baseUrl}/api/convert/capabilities`);
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.ok(Array.isArray(data.extensions));
+    assert.ok(data.extensions.includes('pdf'));
+    assert.ok(data.extensions.includes('pptx'));
+    assert.ok(data.extensions.includes('jpg'));
+    assert.ok(typeof data.maxBytes === 'number');
+    assert.ok(typeof data.features === 'object');
+  } finally {
+    await stopServer(server);
+  }
 });

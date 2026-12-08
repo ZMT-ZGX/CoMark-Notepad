@@ -9,6 +9,12 @@ import { state, $, padAuthHeaders, findPad, getPadToken, showToast } from './cor
 import { openModal, closeModal } from './modal-manager.js';
 import { isInlineImageType } from './files.js';
 
+const PREVIEW_MARKDOWN_MAX_BYTES = 2 * 1024 * 1024;
+const MAX_PREVIEW_IMAGES = 50;
+const IMAGE_LOAD_CONCURRENCY = 4;
+const SAFE_INLINE_IMAGE_RE = /^data:image\/(?:png|jpeg|gif|webp|avif);base64,[A-Za-z0-9+/=]+$/i;
+const SAFE_ATTACHMENT_SRC_RE = /^\/api\/files\/[a-zA-Z0-9_-]+$/;
+
 let activePreview;
 
 function disposePreview() {
@@ -38,7 +44,7 @@ function isActive(preview) {
   return preview === activePreview && !$('#preview-modal').hidden;
 }
 
-async function loadAttachmentImage(preview, img, src, padId) {
+async function fetchAttachmentBlobUrl(preview, src, padId) {
   try {
     const res = await fetch(src, {
       headers: padAuthHeaders(padId),
@@ -46,15 +52,54 @@ async function loadAttachmentImage(preview, img, src, padId) {
       redirect: 'error',
     });
     const mime = res.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
-    if (!res.ok || !isInlineImageType(mime)) return;
+    if (!res.ok || !isInlineImageType(mime)) return null;
     const blob = await res.blob();
-    if (!isActive(preview)) return;
+    if (!isActive(preview)) return null;
     const url = URL.createObjectURL(blob);
     preview.urls.push(url);
-    img.src = url;
+    return url;
   } catch (err) {
     if (err.name !== 'AbortError') console.warn('Could not load preview image', err);
+    return null;
   }
+}
+
+async function loadAttachmentImages(preview, groups, padId) {
+  const entries = [...groups.entries()].slice(0, MAX_PREVIEW_IMAGES);
+  let cursor = 0;
+  async function worker() {
+    while (cursor < entries.length && isActive(preview)) {
+      const [src, imgs] = entries[cursor++];
+      const url = await fetchAttachmentBlobUrl(preview, src, padId);
+      if (!url || !isActive(preview)) continue;
+      for (const img of imgs) img.src = url;
+    }
+  }
+  const workers = Array.from({ length: Math.min(IMAGE_LOAD_CONCURRENCY, entries.length) }, worker);
+  await Promise.all(workers);
+}
+
+function isSafeLinkHref(href) {
+  const trimmed = href.trim();
+  if (!trimmed) return false;
+  if (/^#(?:\/pad\/|\/trash\b)/i.test(trimmed)) return false;
+  if (/^https?:\/\//i.test(trimmed) || /^mailto:/i.test(trimmed)) return true;
+  if (/^#(?!\/)/.test(trimmed)) return true;
+  // Relative path without scheme prefix or protocol-relative //
+  if (/^\/(?!\/)/.test(trimmed)) return true;
+  return !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) && !trimmed.startsWith('//');
+}
+
+function buildMarkedHtml(markdown) {
+  if (typeof marked.Renderer !== 'function') {
+    return marked.parse(markdown, { async: false });
+  }
+  const renderer = new marked.Renderer();
+  renderer.checkbox = (token) => {
+    const isChecked = typeof token === 'object' && token !== null ? !!token.checked : !!token;
+    return `<span aria-hidden="true">${isChecked ? '☑' : '☐'}</span> `;
+  };
+  return marked.parse(markdown, { async: false, renderer });
 }
 
 function renderMarkdown(preview, markdown, padId) {
@@ -68,29 +113,91 @@ function renderMarkdown(preview, markdown, padId) {
     return;
   }
 
-  const fragment = DOMPurify.sanitize(marked.parse(markdown, { async: false }), {
+  const fragment = DOMPurify.sanitize(buildMarkedHtml(markdown), {
     RETURN_DOM_FRAGMENT: true,
-    FORBID_TAGS: ['style', 'form', 'input', 'button', 'template', 'noscript', 'iframe'],
-    FORBID_ATTR: ['style', 'srcdoc', 'formaction'],
+    USE_PROFILES: { html: true },
+    SANITIZE_NAMED_PROPS: true,
+    ALLOW_DATA_ATTR: false,
+    FORBID_TAGS: [
+      'style',
+      'form',
+      'input',
+      'button',
+      'template',
+      'noscript',
+      'iframe',
+      'dialog',
+      'textarea',
+      'select',
+      'option',
+      'audio',
+      'video',
+      'source',
+      'track',
+    ],
+    FORBID_ATTR: [
+      'id',
+      'name',
+      'class',
+      'style',
+      'srcdoc',
+      'formaction',
+      'popover',
+      'popovertarget',
+      'popovertargetaction',
+      'download',
+    ],
+    ALLOWED_URI_REGEXP:
+      /^(?:(?:https?|mailto):|data:image\/(?:png|jpeg|gif|webp|avif);base64,[A-Za-z0-9+/=]+$|\/(?!\/)|#(?!\/(?:pad\/|trash\b))|[^:/?#\s]+(?:[/?#]|$))/i,
   });
-  const attachments = [];
+
+  for (const a of fragment.querySelectorAll('a')) {
+    const href = a.getAttribute('href');
+    if (!href || !isSafeLinkHref(href)) {
+      a.removeAttribute('href');
+      continue;
+    }
+    if (/^https?:\/\//i.test(href.trim())) {
+      a.setAttribute('target', '_blank');
+      a.setAttribute('rel', 'noopener noreferrer');
+    }
+  }
+
+  const attachmentGroups = new Map();
   for (const img of fragment.querySelectorAll('img')) {
-    const src = img.getAttribute('src');
-    if (!src || !/^\/api\/files\/[a-zA-Z0-9_-]+$/.test(src)) continue;
-    img.removeAttribute('src');
     img.removeAttribute('srcset');
-    attachments.push({ img, src });
+    const src = (img.getAttribute('src') || '').trim();
+    if (!src) {
+      img.removeAttribute('src');
+      continue;
+    }
+    if (SAFE_ATTACHMENT_SRC_RE.test(src)) {
+      img.removeAttribute('src');
+      let list = attachmentGroups.get(src);
+      if (!list) {
+        list = [];
+        attachmentGroups.set(src, list);
+      }
+      list.push(img);
+      continue;
+    }
+    if (!SAFE_INLINE_IMAGE_RE.test(src) && !/^https?:\/\//i.test(src)) {
+      img.removeAttribute('src');
+    }
   }
   body.replaceChildren(fragment);
   buildToc(body, $('#preview-toc'));
-  for (const { img, src } of attachments) void loadAttachmentImage(preview, img, src, padId);
+  if (attachmentGroups.size > 0) void loadAttachmentImages(preview, attachmentGroups, padId);
 }
 
 export async function openMarkdownPreview(file) {
   const preview = beginPreview(file.originalName);
   const padId = file.padId || state.currentPadId;
   try {
-    const res = await fetch(`/api/files/${file.id}`, {
+    if (typeof file.size === 'number' && file.size > PREVIEW_MARKDOWN_MAX_BYTES) {
+      throw new Error('文件过大，请下载后查看');
+    }
+    const res = await fetch(`/api/files/${encodeURIComponent(file.id)}`, {
       headers: padAuthHeaders(padId),
       signal: preview.controller.signal,
     });
@@ -98,7 +205,16 @@ export async function openMarkdownPreview(file) {
       const data = await res.json().catch(() => ({}));
       throw new Error(data.error || `HTTP ${res.status}`);
     }
-    renderMarkdown(preview, await res.text(), padId);
+    const contentLen = Number(res.headers.get('content-length') || 0);
+    if (Number.isFinite(contentLen) && contentLen > PREVIEW_MARKDOWN_MAX_BYTES) {
+      preview.controller.abort();
+      throw new Error('文件过大，请下载后查看');
+    }
+    const text = await res.text();
+    if (new Blob([text]).size > PREVIEW_MARKDOWN_MAX_BYTES) {
+      throw new Error('文件过大，请下载后查看');
+    }
+    renderMarkdown(preview, text, padId);
   } catch (err) {
     if (!isActive(preview)) return;
     const body = $('#preview-body');
@@ -145,7 +261,7 @@ function buildToc(bodyEl, tocEl) {
   tocEl.appendChild(frag);
 }
 
-export function closeMarkdownPreview() {
+function closeMarkdownPreview() {
   closeModal('preview-modal');
   disposePreview();
 }

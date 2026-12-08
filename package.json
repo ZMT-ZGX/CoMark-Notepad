@@ -12,19 +12,19 @@
     "lan"
   ],
   "engines": {
-    "node": ">=20.16.0"
+    "node": ">=22.3.0"
   },
   "scripts": {
     "start": "node dist/server.js",
     "dev": "tsx src/server.ts",
     "build": "tsc",
-    "test": "node --test tests/*.test.js",
+    "test": "npm run build && node --test tests/*.test.js",
     "bench": "node bench/run.js",
     "test:e2e": "playwright test",
     "test:e2e:ui": "playwright test --ui",
     "test:e2e:headed": "playwright test --headed",
-    "lint": "eslint src/",
-    "lint:fix": "eslint src/ --fix",
+    "lint": "eslint src/ public/app.js public/js/ convert-worker.js scripts/",
+    "lint:fix": "eslint src/ public/app.js public/js/ convert-worker.js scripts/ --fix",
     "format": "prettier --write 'src/**/*.ts'",
     "format:check": "prettier --check 'src/**/*.ts'",
     "typecheck": "tsc --noEmit",
@@ -34,6 +34,9 @@
     "src/**/*.ts": [
       "eslint --fix",
       "prettier --write"
+    ],
+    "{public/app.js,public/js/**/*.js,convert-worker.js,scripts/*.js}": [
+      "eslint --fix"
     ]
   },
   "simple-git-hooks": {
@@ -54,12 +57,10 @@
     "qrcode": "^1.5.4",
     "read-excel-file": "^9.2.0",
     "turndown": "^7.2.4",
-    "ws": "^8.18.0",
-    "zod": "^4.4.3"
+    "ws": "^8.18.0"
   },
   "devDependencies": {
     "@playwright/test": "^1.61.1",
-    "@types/better-sqlite3": "^7.6.13",
     "@types/express": "^5.0.6",
     "@types/node": "^26.1.0",
     "@types/ws": "^8.18.1",

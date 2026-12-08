@@ -144,11 +144,15 @@ function initWSS(
       // ── Finalize: register connection, bind message/close handlers ──
       function finalizeConnection(unlockToken: string | null = null) {
         ws.ipAddress = clientIp;
+        ws.clientIp = clientIp;
+        ws.isAuthenticated = true;
         ws.clientId = generateId();
         ws.padId = padId;
         ws.isAlive = true;
         ws.sessionToken = ws.userId ? token : null;
         ws.unlockToken = unlockToken;
+        ws.frameWindowStart = Date.now();
+        ws.frameCount = 0;
         ws.patchWindowStart = Date.now();
         ws.patchCount = 0;
         ws.lastPresenceSent = 0;
@@ -175,13 +179,56 @@ function initWSS(
         });
         ws.on('message', (raw: Buffer) => {
           // Last-resort net: a throw from anywhere below would otherwise escape
-          // into ws's receiver and take the process down (there is no
-          // uncaughtException handler). Reject-don't-crash.
+          // into ws's receiver and take the process down. Reject-don't-crash.
           try {
+            const now = Date.now();
+            if (now - (ws.frameWindowStart || 0) > 60000) {
+              ws.frameWindowStart = now;
+              ws.frameCount = 0;
+            }
+            ws.frameCount = (ws.frameCount || 0) + 1;
+            if (ws.frameCount > 360) {
+              safeClose(ws, 4001, 'Rate limit exceeded');
+              return;
+            }
+            // Non-patch control frames should never carry multi-MB payloads
+            const byteLen = Buffer.isBuffer(raw) ? raw.byteLength : Buffer.byteLength(String(raw));
+            if (byteLen > 4096) {
+              // Only valid patch frames may exceed 4KB; peek before full parse
+              let rawObj: unknown;
+              try {
+                rawObj = JSON.parse(raw as unknown as string);
+              } catch {
+                rejectFrame(ws, 'Invalid message', 'unparseable JSON');
+                return;
+              }
+              if ((rawObj as any)?.type !== 'patch') {
+                rejectFrame(ws, 'Invalid message', 'oversized control frame');
+                return;
+              }
+              const parsed = parseWsMessage(rawObj);
+              if (!parsed.ok) {
+                rejectFrame(ws, 'Invalid message', parsed.error);
+                return;
+              }
+              const integrity = admissionDb.databaseIntegrity?.();
+              if (integrity && !integrity.ok) {
+                logger.warn(
+                  { padId: ws.padId, clientId: ws.clientId },
+                  'Patch refused: database integrity check failed (instance is read-only)'
+                );
+                safeClose(ws, 1013, 'Database integrity check failed');
+                return;
+              }
+              handleMessage(ws, parsed.data, patchDeps);
+              return;
+            }
+
             let rawObj: unknown;
             try {
               rawObj = JSON.parse(raw as unknown as string);
             } catch {
+              rejectFrame(ws, 'Invalid message', 'unparseable JSON');
               return;
             }
             const parsed = parseWsMessage(rawObj);
@@ -189,15 +236,12 @@ function initWSS(
               rejectFrame(ws, 'Invalid message', parsed.error);
               return;
             }
-            // Read-only while the database is damaged — the same boot-time
-            // verdict the HTTP write gate and the readiness probe use. A patch
-            // is a write, and SQLite advises against writing to a corrupted
-            // database. 1013: a server-side condition a retry may find gone.
-            if (
-              parsed.data.type === 'patch' &&
-              admissionDb.databaseIntegrity &&
-              !admissionDb.databaseIntegrity().ok
-            ) {
+            if (parsed.data.type === 'auth') {
+              rejectFrame(ws, 'Invalid message', 'unexpected auth frame');
+              return;
+            }
+            const integrity = admissionDb.databaseIntegrity?.();
+            if (parsed.data.type === 'patch' && integrity && !integrity.ok) {
               logger.warn(
                 { padId: ws.padId, clientId: ws.clientId },
                 'Patch refused: database integrity check failed (instance is read-only)'
@@ -237,12 +281,21 @@ function initWSS(
       // ── Password-protected pad: auth handshake ──────────────────
       if (targetPad.password) {
         // Reserve a slot only for admitted sockets entering the async auth window.
+        // Do NOT release the slot before close completes — ws.once('close', releaseReservation)
+        // keeps the slot held until the handshake teardown finishes.
         connections.reserve(clientIp);
         reserved = true;
         ws.once('close', releaseReservation);
+        const rejectAndTerminate = (code: number, reason: string) => {
+          safeClose(ws, code, reason);
+          setTimeout(() => {
+            try {
+              if (ws.readyState !== 3) ws.terminate();
+            } catch {}
+          }, 2000).unref?.();
+        };
         const authTimer = setTimeout(() => {
-          releaseReservation();
-          safeClose(ws, 4403, 'Pad locked');
+          rejectAndTerminate(4403, 'Pad locked');
         }, 1500);
         ws.once('close', () => clearTimeout(authTimer));
         ws.once('message', (raw: Buffer) => {
@@ -252,31 +305,45 @@ function initWSS(
             try {
               rawObj = JSON.parse(raw as unknown as string);
             } catch {
-              releaseReservation();
               rejectFrame(ws, 'Invalid message', 'auth handshake: unparseable JSON');
               return;
             }
             const parsed = parseWsMessage(rawObj);
             if (!parsed.ok) {
-              releaseReservation();
               rejectFrame(ws, 'Invalid message', parsed.error);
               return;
             }
             if (parsed.data.type !== 'auth') {
-              releaseReservation();
               rejectFrame(ws, 'Expected auth message', `got ${parsed.data.type}`);
               return;
             }
             if (!padService || !padService.isValidUnlockToken(parsed.data.padToken, padId)) {
-              releaseReservation();
-              safeClose(ws, 4403, 'Pad locked');
+              rejectAndTerminate(4403, 'Pad locked');
+              return;
+            }
+            // Re-verify session, pad existence & invite grant after the async auth wait
+            if (ws.userId && (!token || !session.verify(token))) {
+              rejectAndTerminate(4401, 'Session expired');
+              return;
+            }
+            const latestPad = admissionDb.pads.findById(padId);
+            if (!latestPad) {
+              rejectAndTerminate(4404, 'Pad not found');
+              return;
+            }
+            if (
+              latestPad.ownerUserId &&
+              latestPad.ownerUserId !== ws.userId &&
+              (!ws.userId ||
+                !admissionDb.invitations.hasAccessGrant(latestPad.ownerUserId, ws.userId))
+            ) {
+              rejectAndTerminate(4401, 'Access denied');
               return;
             }
             finalizeConnection(parsed.data.padToken);
           } catch (err) {
-            releaseReservation();
             logger.error({ err }, 'WS auth handshake failed');
-            safeClose(ws, 4000, 'Internal error');
+            rejectAndTerminate(4000, 'Internal error');
           }
         });
       } else {
@@ -294,28 +361,48 @@ function initWSS(
     const snapshot: CoMarkWebSocket[] = [];
     connections.forEach((ws: CoMarkWebSocket) => snapshot.push(ws));
     for (const ws of snapshot) {
-      if (ws.readyState !== 1) {
+      try {
+        if (ws.readyState !== 1) {
+          connections.remove(ws);
+          continue;
+        }
+        if (ws.sessionToken && !session.verify(ws.sessionToken)) {
+          safeClose(ws, 4401, 'Session expired');
+          continue;
+        }
+        const meta = admissionDb.pads.findByIdMeta(ws.padId);
+        if (!meta) {
+          safeClose(ws, 4404, 'Pad not found');
+          continue;
+        }
+        if (
+          meta.ownerUserId &&
+          meta.ownerUserId !== ws.userId &&
+          (!ws.userId || !admissionDb.invitations.hasAccessGrant(meta.ownerUserId, ws.userId))
+        ) {
+          safeClose(ws, 4401, 'Access denied');
+          continue;
+        }
+        if (
+          ws.unlockToken &&
+          padService &&
+          !padService.isValidUnlockToken(ws.unlockToken, ws.padId)
+        ) {
+          safeClose(ws, 4403, 'Pad locked');
+          continue;
+        }
+        if (ws.isAlive === false) {
+          ws.terminate();
+          continue;
+        }
+        ws.isAlive = false;
+        ws.ping();
+      } catch {
+        try {
+          ws.terminate();
+        } catch {}
         connections.remove(ws);
-        continue;
       }
-      if (ws.sessionToken && session.isTokenRevoked(ws.sessionToken)) {
-        safeClose(ws, 4401, 'Session revoked');
-        continue;
-      }
-      if (
-        ws.unlockToken &&
-        padService &&
-        !padService.isValidUnlockToken(ws.unlockToken, ws.padId)
-      ) {
-        safeClose(ws, 4403, 'Pad locked');
-        continue;
-      }
-      if (ws.isAlive === false) {
-        ws.terminate();
-        continue;
-      }
-      ws.isAlive = false;
-      ws.ping();
     }
   }, HEARTBEAT_INTERVAL_MS);
 

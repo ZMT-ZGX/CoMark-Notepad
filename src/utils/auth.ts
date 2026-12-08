@@ -48,9 +48,25 @@ function resolveFileOwner(userId: string | null, pad: Pad | null): string | null
   return userId || null;
 }
 
+/**
+ * Destructive file operations (delete / convert): permitted for pad managers,
+ * the file's owner, or any authenticated user for unowned legacy uploads.
+ */
+function canModifyFile(
+  userId: string | null,
+  isAdminUser: boolean,
+  file: FileInfo,
+  pad: Pad
+): boolean {
+  if (canManagePad(userId, isAdminUser, pad)) return true;
+  if (file.ownerUserId) return userId === file.ownerUserId;
+  return !pad.ownerUserId && !!userId;
+}
+
 module.exports = {
   canAccessPad,
   canAccessFile,
   canManagePad,
+  canModifyFile,
   resolveFileOwner,
 };

@@ -17,8 +17,18 @@ import type { Pad, SearchRow } from '../types';
 // on first read. Callers always receive a shallow copy, never the cached
 // object itself (the text string is shared — strings are immutable).
 const bodyCache = new Map<number, Pad>();
+let cacheDb: any = null;
+
+function syncBodyCacheHandle(): void {
+  const current = sqlite.getDb();
+  if (cacheDb !== current) {
+    bodyCache.clear();
+    cacheDb = current;
+  }
+}
 
 function findById(id: number): Pad | undefined {
+  syncBodyCacheHandle();
   const hit = bodyCache.get(id);
   if (hit) return { ...hit };
   const row = sqlite
@@ -30,38 +40,24 @@ function findById(id: number): Pad | undefined {
   return { ...pad };
 }
 
-function findAll(): Pad[] {
-  const db = sqlite.getDb();
-  return db.prepare('SELECT * FROM pads ORDER BY id').all().map(rowToPad);
-}
-
-// Columns needed for listing, lock checks and permission/version decisions.
-// Deliberately excludes `text`, which is up to 100KB per pad: reading every
-// body just to render the sidebar or to gate a search result pulled megabytes
-// into memory per request. `text_version` IS included — a meta row must be
-// able to answer "what version is this pad on" (e.g. the conditional-update
-// check) without dragging the body out of SQLite. The revision-throttle
-// columns ride along so versionService.maybeSnapshot() can decide from the
-// same meta row the write already produced. `title` is the pad's explicit
-// title (NULL = unnamed, the body decides — see utils/padTitle). `deleted_at
-// IS NULL` filters the trash out of every user-facing read path (M1:
-// soft-deleted pads are 404 / invisible everywhere; zero-visibility is the
-// leak-prevention contract).
 const META_COLUMNS =
   'id, password, created_at, owner_user_id, creator_code, text_version, deleted_at, last_revision_at, last_revision_version, title';
 
 function findByIdMeta(id: number): Pad | undefined {
+  syncBodyCacheHandle();
+  const hit = bodyCache.get(id);
+  if (hit) return { ...hit, text: '' };
   const row = sqlite
     .prepareCached(`SELECT ${META_COLUMNS} FROM pads WHERE id = ? AND deleted_at IS NULL`)
     .get(id);
-  return row ? rowToPadMeta(row) : undefined;
+  return row ? rowToPad(row) : undefined;
 }
 
 function findAllMeta(): Pad[] {
   return sqlite
     .prepareCached(`SELECT ${META_COLUMNS} FROM pads WHERE deleted_at IS NULL ORDER BY id`)
     .all()
-    .map(rowToPadMeta);
+    .map(rowToPad);
 }
 
 // The start of each body, for callers that must derive a pad's title: the
@@ -74,7 +70,7 @@ function findAllMetaWithHead(): Pad[] {
       `SELECT ${META_COLUMNS}, CASE WHEN title IS NULL THEN substr(text, 1, 400) END AS head FROM pads WHERE deleted_at IS NULL ORDER BY id`
     )
     .all()
-    .map(rowToPadMeta);
+    .map(rowToPad);
 }
 
 // Live pads only. This backs the MAX_PADS ceiling, and a trashed pad is
@@ -106,13 +102,13 @@ function updateText(id: number, text: string): Pad | null {
   // back out of SQLite on every keystroke purely to learn the new version.
   const row = sqlite
     .prepareCached(
-      `UPDATE pads SET text = ?, text_version = text_version + 1 WHERE id = ?
+      `UPDATE pads SET text = ?, text_version = text_version + 1 WHERE id = ? AND deleted_at IS NULL
        RETURNING ${META_COLUMNS}`
     )
     .get(text, id);
   if (!row) return null;
   scheduleSearchSync(id, text);
-  const updated = { ...rowToPadMeta(row), text, textVersion: row.text_version };
+  const updated = { ...rowToPad(row), text, textVersion: row.text_version };
   // The cache entry is a separate object: a caller holding `updated` must not
   // be able to mutate what findById() hands out later.
   bodyCache.set(id, { ...updated });
@@ -130,87 +126,102 @@ function updateText(id: number, text: string): Pad | null {
 // same flush (padFileRefs.refresh) so the TTL sweep reads edges that match
 // the current bodies.
 
-const SEARCH_SYNC_DEBOUNCE_MS = FTS_SYNC_DEBOUNCE_MS;
-
 // Pending bodies, one entry per dirty pad. Kept outside the timer so
 // flushSearchSync() can drain synchronously on shutdown.
 const pendingSearchSync = new Map<number, string>();
 let searchSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let searchSyncRetryCount = 0;
 
 function scheduleSearchSync(id: number, text: string): void {
   pendingSearchSync.set(id, text);
   if (searchSyncTimer) return;
-  searchSyncTimer = setTimeout(flushSearchSync, SEARCH_SYNC_DEBOUNCE_MS);
+  searchSyncTimer = setTimeout(() => flushSearchSync(false), FTS_SYNC_DEBOUNCE_MS);
   searchSyncTimer.unref?.();
 }
 
-function flushSearchSync(): void {
+function flushSearchSync(fromRetry = false): boolean {
   searchSyncTimer = null;
-  if (pendingSearchSync.size === 0) return;
-  // Snapshot and clear up front: from here the entries are the timer's
-  // responsibility. flushSearchSync runs inside a setTimeout callback, so an
-  // unhandled throw would take the whole process down — we never let one
-  // escape onto the timer stack.
+  if (pendingSearchSync.size === 0) {
+    searchSyncRetryCount = 0;
+    return true;
+  }
   const entries = Array.from(pendingSearchSync);
   pendingSearchSync.clear();
-  writeSearchEntries(entries, 0);
+  return writeSearchEntries(entries, fromRetry ? searchSyncRetryCount : 0);
 }
 
 /**
- * Apply the deferred FTS + reference refreshes with the timer-surviving
- * guarantee above. Any SQLite error is swallowed and retried once on the
- * next tick (covers the transient cases — SQLITE_BUSY under a concurrent
- * writer, a WAL checkpoint); a second failure drops the entries rather than
- * retrying forever. Nothing here is unrecoverable: reconcileSearchIndex()
- * rebuilds both derived indexes from the bodies at boot, and any pad edited
- * again schedules a fresh sync.
+ * Apply the deferred FTS + reference refreshes safely. Always verifies the pad
+ * is still present and active in `pads` before updating derived indexes so
+ * stale retries or deletes can never resurrect `pad_file_refs` or overwrite
+ * newer content. Retries once via the single tracked `searchSyncTimer`.
  */
-function writeSearchEntries(entries: [number, string][], attempt: number): void {
+function writeSearchEntries(entries: [number, string][], attempt: number): boolean {
   try {
     const db = sqlite.getDb();
+    const readActive = db.prepare('SELECT text FROM pads WHERE id = ? AND deleted_at IS NULL');
     const update = db.prepare('UPDATE pad_search SET content = ? WHERE id = ?');
     const batch = db.transaction((rows: [number, string][]) => {
       const refLengths = padFileRefs.fileIdLengths(db);
-      for (const [id, text] of rows) {
-        update.run(text, id);
-        padFileRefs.refresh(id, text, refLengths);
+      for (const [id, fallbackText] of rows) {
+        const current = readActive.get(id) as { text?: string } | undefined;
+        if (!current) continue;
+        const latestText = typeof current.text === 'string' ? current.text : fallbackText;
+        update.run(latestText, id);
+        padFileRefs.refresh(id, latestText, refLengths);
       }
     });
     batch(entries);
+    searchSyncRetryCount = 0;
+    return true;
   } catch (err) {
     if (attempt < 1) {
-      const retry = setTimeout(
-        () => writeSearchEntries(entries, attempt + 1),
-        SEARCH_SYNC_DEBOUNCE_MS
-      );
-      retry.unref?.();
-      return;
+      for (const [id, text] of entries) {
+        if (!pendingSearchSync.has(id)) pendingSearchSync.set(id, text);
+      }
+      searchSyncRetryCount = attempt + 1;
+      if (!searchSyncTimer) {
+        searchSyncTimer = setTimeout(() => flushSearchSync(true), FTS_SYNC_DEBOUNCE_MS);
+        searchSyncTimer.unref?.();
+      }
+      return false;
     }
+    searchSyncRetryCount = 0;
     logger.error(
       { err, pads: entries.length },
       'Derived-index refresh failed after retry; rebuilt at next boot'
     );
+    return false;
   }
 }
 
 /**
  * Synchronously flush any pending derived-index refreshes ("now", as opposed
- * to the debounced flush). Called on graceful shutdown so a search started
- * right after a restart never misses recent edits, and by the file TTL sweep
- * so it never acts on reference edges that trail a just-written body.
+ * to the debounced flush). Returns true when pending entries flushed cleanly.
  */
-function flushSearchSyncNow(): void {
+function flushSearchSyncNow(): boolean {
   if (searchSyncTimer) {
     clearTimeout(searchSyncTimer);
     searchSyncTimer = null;
   }
-  flushSearchSync();
+  return flushSearchSync(false);
 }
 
-function updatePassword(id: number, passwordHash: string | null): Pad | null {
-  const result = sqlite
-    .prepareCached('UPDATE pads SET password = ? WHERE id = ?')
-    .run(passwordHash, id);
+function updatePassword(
+  id: number,
+  passwordHash: string | null,
+  expectedPasswordHash?: string | null
+): Pad | null {
+  const result =
+    expectedPasswordHash !== undefined
+      ? sqlite
+          .prepareCached(
+            'UPDATE pads SET password = ? WHERE id = ? AND deleted_at IS NULL AND password IS ?'
+          )
+          .run(passwordHash, id, expectedPasswordHash)
+      : sqlite
+          .prepareCached('UPDATE pads SET password = ? WHERE id = ? AND deleted_at IS NULL')
+          .run(passwordHash, id);
   if (result.changes === 0) return null;
   // The cached body carries the old password hash — drop it so findById
   // re-reads the row instead of answering from the stale entry.
@@ -255,6 +266,35 @@ function remove(id: number): void {
   sqlite.prepareCached('DELETE FROM pads WHERE id = ?').run(id);
 }
 
+/**
+ * Atomically purge a trashed pad and all of its file rows inside one SQLite
+ * transaction. Aborts with `purged: false` if the pad was restored concurrently
+ * (deleted_at IS NULL) or already removed, preventing TTL sweep TOCTOU loss.
+ */
+function purgeTrashedPad(id: number): {
+  purged: boolean;
+  files: Array<{ id: string; filename: string }>;
+} {
+  const db = sqlite.getDb();
+  let files: Array<{ id: string; filename: string }> = [];
+  let purged = false;
+  const run = db.transaction(() => {
+    const delPad = db.prepare('DELETE FROM pads WHERE id = ? AND deleted_at IS NOT NULL').run(id);
+    if (delPad.changes === 0) return;
+    files = db.prepare('SELECT id, filename FROM files WHERE pad_id = ?').all(id);
+    if (files.length > 0) {
+      db.prepare('DELETE FROM files WHERE pad_id = ?').run(id);
+    }
+    purged = true;
+  });
+  run();
+  if (purged) {
+    pendingSearchSync.delete(id);
+    bodyCache.delete(id);
+  }
+  return { purged, files };
+}
+
 // ── Soft delete / trash (revision-history-and-trash.md §5.3) ────────
 //
 // A soft delete flips `deleted_at` and removes the FTS row. The pad_ad /
@@ -267,7 +307,9 @@ function remove(id: number): void {
 function softDeletePad(id: number, deletedAt: number): boolean {
   const db = sqlite.getDb();
   const run = db.transaction(() => {
-    const result = db.prepare('UPDATE pads SET deleted_at = ? WHERE id = ?').run(deletedAt, id);
+    const result = db
+      .prepare('UPDATE pads SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL')
+      .run(deletedAt, id);
     if (result.changes === 0) return false;
     db.prepare('DELETE FROM pad_search WHERE id = ?').run(id);
     return true;
@@ -310,7 +352,7 @@ function restorePad(id: number): Pad | null {
 const TRASH_META_COLUMNS = `${META_COLUMNS}, LENGTH(text) AS char_count, substr(text, 1, 400) AS head`;
 
 function trashRowToPad(row: any): Pad & { charCount: number } {
-  return { ...rowToPadMeta(row), charCount: row.char_count ?? 0 };
+  return { ...rowToPad(row), charCount: row.char_count ?? 0 };
 }
 
 function findTrashPadMetaById(id: number): (Pad & { charCount: number }) | undefined {
@@ -374,73 +416,27 @@ const SEARCH_RESULT_LIMIT = 20;
 function searchPads(matchQuery: string, padIds: number[], shortTokens: string[] = []): SearchRow[] {
   if (padIds.length === 0) return [];
   const db = sqlite.getDb();
-  // bm25() gives relevance ranking; lower score = better match. The column
-  // weights follow the table's column order (id, title, content): a hit on the
-  // title outranks a hit on the body, where a term merely repeated a lot would
-  // otherwise win. FTS5 requires the MATCH / bm25() operand to reference the
-  // virtual table by its actual name (aliasing it as `s MATCH` fails with "no
-  // such column: s").
   const idFilter = padIds.map(() => '?').join(',');
-  const short = likeConstraints(shortTokens, 's.');
-  const where = ['pad_search MATCH ?', `s.id IN (${idFilter})`, short.where]
+  const short = likeConstraints(shortTokens, '');
+  const where = ['pad_search MATCH ?', `id IN (${idFilter})`, short.where]
     .filter(Boolean)
     .join(' AND ');
-  const rows = db
+  // Dynamic IN / variable LIKE clauses use db.prepare directly instead of
+  // prepareCached so variable query shapes never bloat the statement cache.
+  return db
     .prepare(
-      `SELECT s.id, substr(s.content, 1, 200) as content, p.owner_user_id as ownerUserId
-       FROM pad_search s
-       JOIN pads p ON p.id = s.id
+      `SELECT id, substr(content, 1, 200) AS content,
+              snippet(pad_search, 2, '${SNIPPET_MARK_OPEN}', '${SNIPPET_MARK_CLOSE}', '…', 32) AS snippet
+       FROM pad_search
        WHERE ${where}
        ORDER BY bm25(pad_search, 1.0, 8.0, 1.0)
        LIMIT ${SEARCH_RESULT_LIMIT}`
     )
-    .all(matchQuery, ...padIds, ...short.params);
-  return rows;
+    .all(matchQuery, ...padIds, ...short.params) as SearchRow[];
 }
 
-// Private-use delimiters (U+E000 / U+E001) so the client can re-wrap matches
-// in <mark> after HTML-escaping the rest. Using real <mark> here would be
-// indistinguishable from user-authored "<mark>" in pad text and enable XSS
-// after un-escape.
 const SNIPPET_MARK_OPEN = '\uE000';
 const SNIPPET_MARK_CLOSE = '\uE001';
-
-// Compiled statements are cached per database handle. `prepare()` compiles SQL,
-// and the search route calls this once per result (up to 20 per request), so
-// building the statement inline meant 20 compilations on every search.
-let snippetCache: { db: any; withPad: any; global: any } | null = null;
-
-function snippetStatements(db: any) {
-  if (!snippetCache || snippetCache.db !== db) {
-    // Only the constant SQL text is baked in; the MATCH query and pad id stay
-    // bound parameters on every call.
-    const select = (where: string) =>
-      `SELECT snippet(pad_search, 2, '${SNIPPET_MARK_OPEN}', '${SNIPPET_MARK_CLOSE}', '…', 32) AS snippet
-         FROM pad_search
-         WHERE ${where}
-         LIMIT 1`;
-    snippetCache = {
-      db,
-      withPad: db.prepare(select('pad_search MATCH ? AND id = ?')),
-      global: db.prepare(select('pad_search MATCH ?')),
-    };
-  }
-  return snippetCache;
-}
-
-/**
- * Return a highlighted snippet of the pad text centered on the first match,
- * using FTS5's built-in snippet() helper. Returns '' if no match.
- */
-function searchSnippet(matchQuery: string, padId?: number): string {
-  try {
-    const stmts = snippetStatements(sqlite.getDb());
-    const row = padId != null ? stmts.withPad.get(matchQuery, padId) : stmts.global.get(matchQuery);
-    return row?.snippet || '';
-  } catch {
-    return '';
-  }
-}
 
 // ── Substring search for short tokens (LIKE path) ───────────────────
 // The trigram tokenizer cannot represent tokens shorter than three unicode
@@ -481,22 +477,21 @@ function likeConstraints(tokens: string[], prefix = ''): { where: string; params
 function searchPadsLike(tokens: string[], padIds: number[]): SearchRow[] {
   if (tokens.length === 0 || padIds.length === 0) return [];
   const db = sqlite.getDb();
-  const { where, params } = likeConstraints(tokens, 's.');
+  const { where, params } = likeConstraints(tokens, '');
   const idFilter = padIds.map(() => '?').join(',');
-  return db
+  const rows = db
     .prepare(
-      `SELECT s.id, substr(s.content, 1, 200) as content, p.owner_user_id as ownerUserId
-       FROM pad_search s
-       JOIN pads p ON p.id = s.id
-       WHERE s.id IN (${idFilter}) AND ${where}
+      `SELECT id, content
+       FROM pad_search
+       WHERE id IN (${idFilter}) AND ${where}
        LIMIT ${SEARCH_RESULT_LIMIT}`
     )
-    .all(...padIds, ...params);
-}
-
-function getPadSearchContent(padId: number): string {
-  const row = sqlite.getDb().prepare('SELECT content FROM pad_search WHERE id = ?').get(padId);
-  return row?.content || '';
+    .all(...padIds, ...params) as Array<{ id: number; content: string }>;
+  return rows.map((row) => ({
+    id: row.id,
+    content: row.content.slice(0, 200),
+    snippet: likeSnippet(row.content, tokens),
+  }));
 }
 
 // Manual snippet builder for LIKE-path hits — FTS5's snippet() only works on
@@ -535,29 +530,7 @@ function likeSnippet(content: string, tokens: string[]): string {
 function rowToPad(row: any): Pad {
   return {
     id: row.id,
-    text: row.text,
-    textVersion: row.text_version,
-    password: row.password ?? null,
-    createdAt: row.created_at,
-    ownerUserId: row.owner_user_id ?? null,
-    creatorCode: row.creator_code ?? null,
-    deletedAt: row.deleted_at ?? null,
-    lastRevisionAt: row.last_revision_at ?? null,
-    lastRevisionVersion: row.last_revision_version ?? 0,
-    title: row.title ?? null,
-    ...(row.head != null ? { head: row.head } : {}),
-  };
-}
-
-// Used for the metadata-only queries. `text` is intentionally empty: these
-// rows exist for listing, lock checks and permission decisions, and any code
-// that needs the document body must go through findById / findAll. Unlike
-// `text`, `textVersion` carries the real value (see META_COLUMNS), and so does
-// `title`. `head` is present only on rows from the with-head queries.
-function rowToPadMeta(row: any): Pad {
-  return {
-    id: row.id,
-    text: '',
+    text: row.text ?? '',
     textVersion: row.text_version ?? 0,
     password: row.password ?? null,
     createdAt: row.created_at,
@@ -574,7 +547,6 @@ function rowToPadMeta(row: any): Pad {
 module.exports = {
   findById,
   findByIdMeta,
-  findAll,
   findAllMeta,
   findAllMetaWithHead,
   count,
@@ -584,6 +556,7 @@ module.exports = {
   updatePassword,
   syncRevisionMetaCache,
   remove,
+  purgeTrashedPad,
   softDeletePad,
   restorePad,
   findTrashPadMetaById,
@@ -591,8 +564,5 @@ module.exports = {
   findExpiredTrash,
   searchPads,
   searchPadsLike,
-  getPadSearchContent,
-  likeSnippet,
-  searchSnippet,
   flushSearchSyncNow,
 };

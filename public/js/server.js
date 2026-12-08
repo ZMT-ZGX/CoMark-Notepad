@@ -1,264 +1,250 @@
-import { state, padAuthHeaders, safeJsonParse, MAX_FILE_SIZE } from './core.js';
+import { state, padAuthHeaders, safeJsonParse } from './core.js';
+
+async function requestJson(url, options = {}, fallbackError = 'Request failed', enrichError = null) {
+  const res = await fetch(url, options);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || fallbackError);
+    if (enrichError) enrichError(err, res, data);
+    throw err;
+  }
+  return data;
+}
+
+function withAdminHeader(headers = {}) {
+  return state.adminToken ? { ...headers, 'X-Admin-Token': state.adminToken } : headers;
+}
 
 // --- Pad API ---
 
 export async function fetchState() {
   // All stored unlock tokens so locked pads' file lists are included when unlocked.
-  const res = await fetch('/api/state', { headers: padAuthHeaders() });
-  if (!res.ok) throw new Error('Failed to load state');
-  return res.json();
+  return requestJson('/api/state', { headers: padAuthHeaders() }, 'Failed to load state');
 }
 
 export async function fetchPadContent(padId) {
-  return fetch(`/api/pads/${padId}`, { headers: padAuthHeaders(padId) });
+  return fetch(`/api/pads/${encodeURIComponent(padId)}`, { headers: padAuthHeaders(padId) });
 }
 
 export async function updatePadText(padId, text, wsId, baseVersion) {
-  const headers = padAuthHeaders(padId, { 'Content-Type': 'application/json' });
-  const body = { text, _wsId: wsId };
-  // Always sent: the server rejects a full-text write that declares no base
-  // version, so a conditional here would silently turn an unsynced pad into a
-  // permanent 409. `text-sync` keeps textVersion numeric from pad load onward.
-  body.baseVersion = baseVersion ?? 0;
-  const res = await fetch(`/api/pads/${padId}/text`, {
-    method: 'PUT',
-    headers,
-    body: JSON.stringify(body),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const err = new Error('Failed to sync text');
-    err.status = res.status;
-    err.data = data;
-    throw err;
-  }
-  return data;
+  return requestJson(
+    `/api/pads/${encodeURIComponent(padId)}/text`,
+    {
+      method: 'PUT',
+      headers: padAuthHeaders(padId, { 'Content-Type': 'application/json' }),
+      // Always sent: the server rejects a full-text write without baseVersion.
+      body: JSON.stringify({ text, _wsId: wsId, baseVersion: baseVersion ?? 0 }),
+    },
+    'Failed to sync text',
+    (err, res, data) => {
+      err.message = data.error || 'Failed to sync text';
+      err.status = res.status;
+      err.data = data;
+    }
+  );
 }
 
 export async function createPadApi() {
-  const res = await fetch('/api/pads', { method: 'POST' });
-  if (!res.ok) throw new Error('Failed to create pad');
-  return res.json();
+  return requestJson('/api/pads', { method: 'POST' }, 'Failed to create pad');
 }
 
 export async function renamePadApi(padId, title) {
-  const headers = padAuthHeaders(padId, { 'Content-Type': 'application/json' });
-  if (state.adminToken) headers['X-Admin-Token'] = state.adminToken;
-  const res = await fetch(`/api/pads/${padId}`, {
-    method: 'PATCH',
-    headers,
-    body: JSON.stringify({ title }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || '重命名失败');
-  return data;
+  const headers = withAdminHeader(padAuthHeaders(padId, { 'Content-Type': 'application/json' }));
+  return requestJson(
+    `/api/pads/${encodeURIComponent(padId)}`,
+    { method: 'PATCH', headers, body: JSON.stringify({ title }) },
+    '重命名失败'
+  );
 }
 
 export async function deletePadApi(padId) {
-  const res = await fetch(`/api/pads/${padId}`, {
-    method: 'DELETE',
-    headers: padAuthHeaders(padId),
-  });
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    throw new Error(data.error || 'Delete failed');
-  }
+  await requestJson(
+    `/api/pads/${encodeURIComponent(padId)}`,
+    { method: 'DELETE', headers: withAdminHeader(padAuthHeaders(padId)) },
+    'Delete failed'
+  );
 }
 
 export async function setPadPassword(padId, password, currentPassword, wsId = state.wsId) {
-  const headers = padAuthHeaders(padId, { 'Content-Type': 'application/json' });
   const body = { password: password || null };
   if (currentPassword) body.currentPassword = currentPassword;
   if (wsId) body._wsId = wsId;
-  const res = await fetch(`/api/pads/${padId}/password`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    throw new Error(data.error || 'Failed to set password');
-  }
-  return res.json();
+  return requestJson(
+    `/api/pads/${encodeURIComponent(padId)}/password`,
+    {
+      method: 'POST',
+      headers: withAdminHeader(padAuthHeaders(padId, { 'Content-Type': 'application/json' })),
+      body: JSON.stringify(body),
+    },
+    'Failed to set password'
+  );
 }
 
 export async function unlockPadApi(padId, password) {
-  const res = await fetch(`/api/pads/${padId}/unlock`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ password }),
-  });
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    throw new Error(data.error || 'Wrong password');
-  }
-  return res.json();
+  return requestJson(
+    `/api/pads/${encodeURIComponent(padId)}/unlock`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password }),
+    },
+    'Wrong password'
+  );
 }
 
 // --- Revision history & trash API ---
 
 export async function listRevisionsApi(padId) {
-  const res = await fetch(`/api/pads/${padId}/revisions`, { headers: padAuthHeaders(padId) });
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    throw new Error(data.error || 'Failed to load revisions');
-  }
-  return res.json();
+  return requestJson(
+    `/api/pads/${encodeURIComponent(padId)}/revisions`,
+    { headers: withAdminHeader(padAuthHeaders(padId)) },
+    'Failed to load revisions'
+  );
 }
 
 export async function getRevisionApi(padId, revisionId) {
-  const res = await fetch(`/api/pads/${padId}/revisions/${revisionId}`, {
-    headers: padAuthHeaders(padId),
-  });
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    throw new Error(data.error || 'Failed to load revision');
-  }
-  return res.json();
+  return requestJson(
+    `/api/pads/${encodeURIComponent(padId)}/revisions/${encodeURIComponent(revisionId)}`,
+    { headers: withAdminHeader(padAuthHeaders(padId)) },
+    'Failed to load revision'
+  );
 }
 
 export async function restoreRevisionApi(padId, revisionId, baseVersion, wsId = state.wsId) {
-  const headers = padAuthHeaders(padId, { 'Content-Type': 'application/json' });
   const body = { baseVersion };
   if (wsId) body._wsId = wsId;
-  const res = await fetch(`/api/pads/${padId}/revisions/${revisionId}/restore`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const err = new Error(data.error || 'Restore failed');
-    err.conflict = !!data.conflict;
-    err.text = data.text;
-    err.textVersion = data.textVersion;
-    throw err;
-  }
-  return data;
+  return requestJson(
+    `/api/pads/${encodeURIComponent(padId)}/revisions/${encodeURIComponent(revisionId)}/restore`,
+    {
+      method: 'POST',
+      headers: withAdminHeader(padAuthHeaders(padId, { 'Content-Type': 'application/json' })),
+      body: JSON.stringify(body),
+    },
+    'Restore failed',
+    (err, _res, data) => {
+      err.conflict = !!data.conflict;
+      err.text = data.text;
+      err.textVersion = data.textVersion;
+    }
+  );
 }
 
 export async function listTrashApi() {
-  const res = await fetch('/api/trash');
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    throw new Error(data.error || 'Failed to load trash');
-  }
-  return res.json();
+  return requestJson('/api/trash', { headers: withAdminHeader() }, 'Failed to load trash');
 }
 
 export async function restoreTrashApi(padId) {
-  const res = await fetch(`/api/trash/${padId}/restore`, { method: 'POST' });
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    throw new Error(data.error || 'Restore failed');
-  }
-  return res.json();
+  return requestJson(
+    `/api/trash/${encodeURIComponent(padId)}/restore`,
+    { method: 'POST', headers: withAdminHeader() },
+    'Restore failed'
+  );
 }
 
 export async function purgeTrashApi(padId) {
-  const res = await fetch(`/api/trash/${padId}`, { method: 'DELETE' });
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    throw new Error(data.error || 'Purge failed');
-  }
-  return res.json();
+  return requestJson(
+    `/api/trash/${encodeURIComponent(padId)}`,
+    { method: 'DELETE', headers: withAdminHeader() },
+    'Purge failed'
+  );
 }
 
 // --- Write-access gate API ---
 
 export async function fetchWriteStatus() {
   const res = await fetch('/api/write-access/status');
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
 
 export async function redeemPassphraseApi(passphrase) {
-  const res = await fetch('/api/write-access/redeem', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ passphrase }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const err = new Error(data.error || 'Failed');
-    err.code = data.code;
-    err.status = res.status;
-    throw err;
-  }
-  return data;
+  return requestJson(
+    '/api/write-access/redeem',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passphrase }),
+    },
+    'Failed',
+    (err, res, data) => {
+      err.code = data.code;
+      err.status = res.status;
+    }
+  );
 }
 
 export async function releaseWriteAccessApi() {
   const res = await fetch('/api/write-access/release', { method: 'DELETE' });
-  return res.ok;
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || '释放写权限失败');
+  return true;
 }
 
 export async function updateProfileApi(displayName) {
-  const res = await fetch('/api/auth/me', {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ displayName: displayName ?? null }),
-  });
-  if (!res.ok) throw new Error('Failed to update profile');
-  return res.json();
+  return requestJson(
+    '/api/auth/me',
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: displayName ?? null }),
+    },
+    'Failed to update profile'
+  );
 }
 
 // --- Admin member management (X-Admin-Token header) ---
 
 export async function fetchMembersApi(adminToken) {
-  const res = await fetch('/api/members', { headers: { 'X-Admin-Token': adminToken } });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || 'Admin access denied');
+  const data = await requestJson(
+    '/api/members',
+    { headers: { 'X-Admin-Token': adminToken } },
+    'Admin access denied'
+  );
   return data.members;
 }
 
 export async function grantMemberWriteApi(code, adminToken) {
-  const res = await fetch(`/api/members/${code}/write`, {
-    method: 'POST',
-    headers: { 'X-Admin-Token': adminToken },
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || 'Grant failed');
+  const data = await requestJson(
+    `/api/members/${encodeURIComponent(code)}/write`,
+    { method: 'POST', headers: { 'X-Admin-Token': adminToken } },
+    'Grant failed'
+  );
   return data.grant;
 }
 
 export async function revokeMemberWriteApi(code, adminToken) {
-  const res = await fetch(`/api/members/${code}/write`, {
-    method: 'DELETE',
-    headers: { 'X-Admin-Token': adminToken },
-  });
-  if (!res.ok) throw new Error('Revoke failed');
+  await requestJson(
+    `/api/members/${encodeURIComponent(code)}/write`,
+    { method: 'DELETE', headers: { 'X-Admin-Token': adminToken } },
+    'Revoke failed'
+  );
   return true;
 }
 
 // --- File API ---
 
 export async function deleteFileApi(fileId, padId) {
-  const headers = padAuthHeaders(padId || state.currentPadId, {
-    'Content-Type': 'application/json',
-  });
-  const res = await fetch(`/api/files/${fileId}`, {
-    method: 'DELETE',
-    headers,
-    body: JSON.stringify({ _wsId: state.wsId }),
-  });
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    throw new Error(data.error || 'Delete failed');
-  }
+  await requestJson(
+    `/api/files/${encodeURIComponent(fileId)}`,
+    {
+      method: 'DELETE',
+      headers: withAdminHeader(padAuthHeaders(padId || state.currentPadId, { 'Content-Type': 'application/json' })),
+      body: JSON.stringify({ _wsId: state.wsId }),
+    },
+    'Delete failed'
+  );
 }
 
 export async function convertFileApi(fileId, padId) {
-  const headers = padAuthHeaders(padId || state.currentPadId, {
-    'Content-Type': 'application/json',
-  });
-  const res = await fetch(`/api/convert/${fileId}`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ _wsId: state.wsId }),
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || 'Conversion failed');
-  return data;
+  return requestJson(
+    `/api/convert/${encodeURIComponent(fileId)}`,
+    {
+      method: 'POST',
+      headers: padAuthHeaders(padId || state.currentPadId, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ _wsId: state.wsId }),
+    },
+    'Conversion failed'
+  );
 }
 
 // --- Auth API ---
@@ -278,26 +264,27 @@ export async function registerUser() {
 // --- Invitation API ---
 
 export async function createInvitation() {
-  const res = await fetch('/api/invitations', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ maxUses: 5 }),
-  });
-  if (!res.ok) throw new Error('Failed to create invitation');
-  return res.json();
+  return requestJson(
+    '/api/invitations',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ maxUses: 5 }),
+    },
+    'Failed to create invitation'
+  );
 }
 
 export async function redeemInvitation(token) {
-  const res = await fetch('/api/invitations/redeem', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ token }),
-  });
-  if (!res.ok) {
-    const data = await res.json();
-    throw new Error(data.error || 'Redeem failed');
-  }
-  return res.json();
+  return requestJson(
+    '/api/invitations/redeem',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    },
+    'Redeem failed'
+  );
 }
 
 // --- Convert Capabilities ---

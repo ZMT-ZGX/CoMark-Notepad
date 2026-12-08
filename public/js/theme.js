@@ -2,10 +2,12 @@ import { $ } from './core.js';
 
 const THEME_COLOR_LIGHT = '#f8f9fa';
 const THEME_COLOR_DARK = '#131314';
+const VALID_MODES = ['auto', 'dark', 'light'];
 
 function readStoredTheme() {
   try {
-    return localStorage.getItem('notepad-theme') || 'auto';
+    const raw = localStorage.getItem('notepad-theme');
+    return VALID_MODES.includes(raw) ? raw : 'auto';
   } catch {
     return 'auto';
   }
@@ -27,17 +29,25 @@ function syncThemeColor(resolvedTheme) {
   }
 }
 
-function applyTheme() {
-  const resolved = themeMode === 'auto'
+function resolveTheme(mode) {
+  return mode === 'auto'
     ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
-    : themeMode;
+    : mode;
+}
+
+function applyTheme() {
+  const resolved = resolveTheme(themeMode);
   document.documentElement.dataset.theme = resolved;
   syncThemeColor(resolved);
 }
 
 function toggleTheme() {
-  const order = ['auto', 'dark', 'light'];
-  themeMode = order[(order.indexOf(themeMode) + 1) % 3];
+  const before = resolveTheme(themeMode);
+  let nextIdx = (VALID_MODES.indexOf(themeMode) + 1) % VALID_MODES.length;
+  if (resolveTheme(VALID_MODES[nextIdx]) === before) {
+    nextIdx = (nextIdx + 1) % VALID_MODES.length;
+  }
+  themeMode = VALID_MODES[nextIdx];
   writeStoredTheme(themeMode);
   applyTheme();
 }

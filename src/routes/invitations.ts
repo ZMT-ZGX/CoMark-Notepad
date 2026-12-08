@@ -1,30 +1,18 @@
 'use strict';
 
 const express = require('express');
-const rateLimit = require('express-rate-limit');
-const { ipKeyGenerator } = rateLimit;
-const { checkOrigin } = require('../middlewares/security');
+const { ipKeyGenerator } = require('express-rate-limit');
+const { checkOrigin, createRateLimiter } = require('../middlewares/security');
 const { UnauthorizedError } = require('../utils/errors');
 const { validate } = require('../middlewares/validate');
 const { CreateInvitationSchema, RedeemInvitationSchema } = require('../validators/invitations');
 const { requireWriteAccess } = require('../middlewares/writeAccess');
 
-const redeemLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 20,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many redeem attempts.' },
-});
+const redeemLimiter = createRateLimiter(15 * 60 * 1000, 20, 'Too many redeem attempts.');
 
-const inviteCreateLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 20,
+const inviteCreateLimiter = createRateLimiter(15 * 60 * 1000, 20, 'Too many invitations created.', {
   keyGenerator: (req: any) =>
     req.userId || ipKeyGenerator(req.ip || req.socket.remoteAddress || ''),
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many invitations created.' },
 });
 
 function createRouter(inviteService: any, writeAccessService: any) {
@@ -82,8 +70,9 @@ function createRouter(inviteService: any, writeAccessService: any) {
     }
   });
 
-  // Delete invitation
-  router.delete('/:token', checkOrigin, writeGate, async (req: any, res: any, next: any) => {
+  // Delete invitation — NOT behind writeGate so users whose grant expired or
+  // was revoked can still revoke their own outstanding invitations.
+  router.delete('/:token', checkOrigin, async (req: any, res: any, next: any) => {
     try {
       if (!req.userId) throw UnauthorizedError('Authentication required');
       const result = await inviteService.delete(req.userId, req.params.token);

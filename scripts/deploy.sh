@@ -18,6 +18,7 @@ IMAGE="${IMAGE:-comark-notepad:local}"
 ROLLBACK_IMAGE="${ROLLBACK_IMAGE:-comark-notepad:rollback}"
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-120}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR/.."
 
 DO_PULL=0
 DO_BACKUP=1
@@ -46,8 +47,12 @@ if [ ! -f .env ]; then
   exit 1
 fi
 
-if grep -q '^SESSION_SECRET=$' .env; then
-  echo "error: SESSION_SECRET is empty in .env. Generate one with: openssl rand -hex 32" >&2
+if ! grep -Eq '^[[:space:]]*SESSION_SECRET=[^[:space:]#]+' .env; then
+  echo "error: SESSION_SECRET is missing or empty in .env. Generate one with: openssl rand -hex 32" >&2
+  exit 1
+fi
+if ! grep -Eq '^[[:space:]]*PUBLIC_ORIGIN=https?://[^[:space:]#]+' .env; then
+  echo "error: PUBLIC_ORIGIN is missing or invalid in .env." >&2
   exit 1
 fi
 
@@ -64,14 +69,14 @@ wait_healthy() {
   while [ "$elapsed" -lt "$HEALTH_TIMEOUT" ]; do
     local status
     status="$(container_status)"
-    if [ "$status" = "healthy" ]; then
-      echo "container healthy after ${elapsed}s"
+    if [ "$status" = "healthy" ] && docker exec "$APP_SERVICE" sh -c 'wget -qO /dev/null "http://127.0.0.1:${PORT:-8000}/api/health/ready"' >/dev/null 2>&1; then
+      echo "container healthy & ready after ${elapsed}s"
       return 0
     fi
     sleep 3
     elapsed=$((elapsed + 3))
   done
-  echo "error: container did not become healthy within ${HEALTH_TIMEOUT}s (last status: $(container_status))" >&2
+  echo "error: container did not become ready within ${HEALTH_TIMEOUT}s (last status: $(container_status))" >&2
   return 1
 }
 
@@ -100,27 +105,27 @@ if [ "$DO_PULL" -eq 1 ]; then
   git pull --ff-only
 fi
 
-if [ "$DO_BACKUP" -eq 1 ] && docker inspect "$APP_SERVICE" >/dev/null 2>&1; then
+if [ "$DO_BACKUP" -eq 1 ] && [ "$(docker inspect -f '{{.State.Running}}' "$APP_SERVICE" 2>/dev/null || echo false)" = "true" ]; then
   echo "==> backing up before deploy"
-  "$SCRIPT_DIR/backup.sh" || echo "warning: backup failed, continuing" >&2
+  CONTAINER="$APP_SERVICE" "$SCRIPT_DIR/backup.sh"
 fi
 
-# Keep the currently running image so we can restore it if the new one is bad.
-if docker image inspect "$IMAGE" >/dev/null 2>&1; then
+# Capture the currently running container's exact image ID so rollback restores
+# the actual running release rather than a stale/retagged `:local` pointer.
+RUNNING_IMAGE_ID="$(docker inspect --type container --format '{{.Image}}' "$APP_SERVICE" 2>/dev/null || true)"
+if [ -n "$RUNNING_IMAGE_ID" ]; then
+  docker tag "$RUNNING_IMAGE_ID" "$ROLLBACK_IMAGE"
+elif docker image inspect "$IMAGE" >/dev/null 2>&1; then
   docker tag "$IMAGE" "$ROLLBACK_IMAGE"
 fi
 
 echo "==> building"
 "${COMPOSE[@]}" build "$APP_SERVICE"
 
-echo "==> starting"
-"${COMPOSE[@]}" up -d
-
-echo "==> waiting for health check"
-if ! wait_healthy; then
+echo "==> starting and waiting for readiness"
+if ! "${COMPOSE[@]}" up -d || ! wait_healthy; then
   rollback
 fi
 
 echo "==> done"
 "${COMPOSE[@]}" ps
-docker image prune -f >/dev/null 2>&1 || true

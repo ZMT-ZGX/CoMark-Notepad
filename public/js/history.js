@@ -7,8 +7,9 @@
  * global state (core.js state shape stays untouched per AGENTS.md).
  */
 
-import { state, $, showToast, escapeHtml, timeAgo, getPadSync, dropPadState } from './core.js';
+import { state, $, showToast, timeAgo, getPadSync, dropPadState } from './core.js';
 import {
+  fetchPadContent,
   listRevisionsApi,
   getRevisionApi,
   restoreRevisionApi,
@@ -24,70 +25,94 @@ import { showConfirmModal } from './modals.js';
 
 let revisionPadId = null;
 let previewingRevision = null;
+let revListSeq = 0;
+let revPreviewSeq = 0;
+let trashSeq = 0;
+
+function createEmptyNote(text) {
+  const el = document.createElement('div');
+  el.className = 'revision-empty';
+  el.textContent = text;
+  return el;
+}
 
 export function showRevisionModal(padId) {
   revisionPadId = padId;
   previewingRevision = null;
   $('#revision-preview').hidden = true;
-  $('#revision-list').innerHTML = '<div class="revision-empty">加载中…</div>';
+  $('#revision-list').replaceChildren(createEmptyNote('加载中…'));
   openModal('revision-modal');
-  loadRevisions(padId);
+  void loadRevisions(padId);
 }
 
 async function loadRevisions(padId) {
+  const seq = ++revListSeq;
   try {
     const revisions = await listRevisionsApi(padId);
-    // Guard against a pad switch while the request was in flight.
-    if (padId !== revisionPadId) return;
+    if (seq !== revListSeq || padId !== revisionPadId) return;
     renderRevisions(revisions);
   } catch (e) {
-    if (padId !== revisionPadId) return;
-    $('#revision-list').innerHTML = `<div class="revision-empty">${escapeHtml(e.message)}</div>`;
+    if (seq !== revListSeq || padId !== revisionPadId) return;
+    $('#revision-list').replaceChildren(createEmptyNote(e.message));
   }
 }
 
 function renderRevisions(revisions) {
   const list = $('#revision-list');
   if (!Array.isArray(revisions) || revisions.length === 0) {
-    list.innerHTML = '<div class="revision-empty">还没有历史快照</div>';
+    list.replaceChildren(createEmptyNote('还没有历史快照'));
     return;
   }
-  list.innerHTML = revisions
-    .map(
-      (r) => `
-    <button type="button" class="revision-row" data-rid="${r.id}">
-      <span class="revision-ver">v${r.textVersion}</span>
-      <span class="revision-meta">${timeAgo(r.createdAt)} · ${escapeHtml(r.authorName || r.authorCode || '匿名')} · ${r.charCount} 字</span>
-    </button>`
-    )
-    .join('');
-  list.querySelectorAll('.revision-row').forEach((node) => {
-    node.addEventListener('click', () => previewRevision(Number(node.dataset.rid)));
+  const nodes = revisions.map((r) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'revision-row';
+    btn.dataset.rid = String(r.id);
+    const ver = document.createElement('span');
+    ver.className = 'revision-ver';
+    ver.textContent = `v${r.textVersion}`;
+    const meta = document.createElement('span');
+    meta.className = 'revision-meta';
+    meta.textContent = `${timeAgo(r.createdAt)} · ${r.authorName || r.authorCode || '匿名'} · ${r.charCount} 字`;
+    btn.append(ver, meta);
+    btn.addEventListener('click', () => previewRevision(Number(r.id)));
+    return btn;
   });
+  list.replaceChildren(...nodes);
 }
 
 async function previewRevision(revisionId) {
   const targetPadId = revisionPadId;
+  const seq = ++revPreviewSeq;
   try {
     const rev = await getRevisionApi(targetPadId, revisionId);
-    if (targetPadId !== revisionPadId) return;
+    if (seq !== revPreviewSeq || targetPadId !== revisionPadId) return;
     previewingRevision = rev;
     $('#revision-preview-meta').textContent = `v${rev.textVersion} · ${timeAgo(rev.createdAt)} · ${rev.charCount} 字 · ${rev.authorName || rev.authorCode || '匿名'}`;
-    // textContent, never innerHTML: snapshot bodies are user content.
     $('#revision-preview-text').textContent = rev.text;
     $('#revision-preview').hidden = false;
   } catch (e) {
-    showToast(e.message, 'error');
+    if (seq === revPreviewSeq) showToast(e.message, 'error');
   }
+}
+
+async function resolveCurrentVersion(padId) {
+  if (padId === state.currentPadId) return getPadSync(padId).textVersion;
+  try {
+    const res = await fetchPadContent(padId);
+    if (res.ok) {
+      const data = await res.json();
+      if (Number.isInteger(data.textVersion)) return data.textVersion;
+    }
+  } catch {}
+  return getPadSync(padId).textVersion;
 }
 
 async function restoreToRevision() {
   if (!previewingRevision) return;
   const padId = revisionPadId;
   const rev = previewingRevision;
-  // Rollback is a full-body overwrite: require the confirmed server version
-  // as baseVersion (same concurrency contract as the text-write path).
-  const baseVersion = getPadSync(padId).textVersion;
+  const baseVersion = await resolveCurrentVersion(padId);
   showConfirmModal(
     `回滚到 v${rev.textVersion}？`,
     '当前内容会先自动保存为快照，回滚本身可以再次撤销。',
@@ -96,18 +121,11 @@ async function restoreToRevision() {
       try {
         const result = await restoreRevisionApi(padId, rev.id, baseVersion);
         closeModal('revision-modal');
-        // A rollback REPLACES the body: any pending local sync state (an
-        // in-flight patch, a not-yet-sent target) would otherwise re-send the
-        // pre-rollback content as a patch and resurrect it. The pre-rollback
-        // body is already snapshotted server-side, so dropping the local
-        // per-pad sync state and reloading is safe — and matches what the
-        // user just asked for.
         dropPadState(padId);
         if (padId === state.currentPadId) await loadPadContent();
         showToast(`已回到版本 v${result.textVersion}，当前状态已存为快照`, 'success');
       } catch (e) {
         if (e.conflict) {
-          // Someone edited meanwhile — resync the editor to the server state.
           closeModal('revision-modal');
           if (padId === state.currentPadId) await loadPadContent();
           showToast('内容已被他人更新，请刷新后再试', 'error');
@@ -122,49 +140,65 @@ async function restoreToRevision() {
 // ── Trash ────────────────────────────────────────────────────────────
 
 export function showTrashModal() {
-  $('#trash-list').innerHTML = '<div class="revision-empty">加载中…</div>';
+  $('#trash-list').replaceChildren(createEmptyNote('加载中…'));
   openModal('trash-modal');
-  loadTrash();
+  void loadTrash();
 }
 
 async function loadTrash() {
+  const seq = ++trashSeq;
   try {
     const items = await listTrashApi();
+    if (seq !== trashSeq) return;
     renderTrash(items);
   } catch (e) {
-    $('#trash-list').innerHTML = `<div class="revision-empty">${escapeHtml(e.message)}</div>`;
+    if (seq !== trashSeq) return;
+    $('#trash-list').replaceChildren(createEmptyNote(e.message));
   }
 }
 
 function renderTrash(items) {
   const list = $('#trash-list');
   if (!Array.isArray(items) || items.length === 0) {
-    list.innerHTML = '<div class="revision-empty">回收站是空的</div>';
+    list.replaceChildren(createEmptyNote('回收站是空的'));
     return;
   }
-  list.innerHTML = items
-    .map(
-      (t) => `
-    <div class="trash-row">
-      <div class="trash-info">
-        <span class="trash-id">${escapeHtml(t.title || `Pad #${t.id}`)}</span>
-        <span class="revision-meta">${timeAgo(t.deletedAt)}删除 · ${t.charCount} 字 · ${Math.max(1, Math.ceil((t.expiresAt - Date.now()) / 86400000))}天后清除${t.hasPassword ? ' · 🔒' : ''}</span>
-      </div>
-      <div class="trash-actions">
-        <button type="button" class="modal-btn confirm trash-restore" data-tid="${t.id}">恢复</button>
-        <button type="button" class="modal-btn danger trash-purge" data-tid="${t.id}">彻底删除</button>
-      </div>
-    </div>`
-    )
-    .join('');
-  list.querySelectorAll('.trash-restore').forEach((node) => {
-    node.addEventListener('click', (e) =>
-      withPending(e.currentTarget, () => restoreFromTrash(Number(node.dataset.tid)))
-    );
+  const nodes = items.map((t) => {
+    const row = document.createElement('div');
+    row.className = 'trash-row';
+
+    const info = document.createElement('div');
+    info.className = 'trash-info';
+    const idEl = document.createElement('span');
+    idEl.className = 'trash-id';
+    idEl.textContent = t.title || `Pad #${t.id}`;
+    const meta = document.createElement('span');
+    meta.className = 'revision-meta';
+    const daysLeft = Math.max(1, Math.ceil((t.expiresAt - Date.now()) / 86400000));
+    meta.textContent = `${timeAgo(t.deletedAt)}删除 · ${t.charCount} 字 · ${daysLeft}天后清除${t.hasPassword ? ' · 🔒' : ''}`;
+    info.append(idEl, meta);
+
+    const actions = document.createElement('div');
+    actions.className = 'trash-actions';
+    const restoreBtn = document.createElement('button');
+    restoreBtn.type = 'button';
+    restoreBtn.className = 'modal-btn confirm trash-restore';
+    restoreBtn.dataset.tid = String(t.id);
+    restoreBtn.textContent = '恢复';
+    restoreBtn.addEventListener('click', (e) => withPending(e.currentTarget, () => restoreFromTrash(Number(t.id))));
+
+    const purgeBtn = document.createElement('button');
+    purgeBtn.type = 'button';
+    purgeBtn.className = 'modal-btn danger trash-purge';
+    purgeBtn.dataset.tid = String(t.id);
+    purgeBtn.textContent = '彻底删除';
+    purgeBtn.addEventListener('click', () => purgeFromTrash(Number(t.id)));
+    actions.append(restoreBtn, purgeBtn);
+
+    row.append(info, actions);
+    return row;
   });
-  list.querySelectorAll('.trash-purge').forEach((node) => {
-    node.addEventListener('click', () => purgeFromTrash(Number(node.dataset.tid)));
-  });
+  list.replaceChildren(...nodes);
 }
 
 async function restoreFromTrash(padId) {
@@ -172,10 +206,10 @@ async function restoreFromTrash(padId) {
     await restoreTrashApi(padId);
     showToast(`Pad ${padId} 已恢复`, 'success');
     await refreshPads();
-    loadTrash();
+    await loadTrash();
   } catch (e) {
     showToast(e.message, 'error');
-    loadTrash();
+    await loadTrash();
   }
 }
 
@@ -188,10 +222,10 @@ function purgeFromTrash(padId) {
       try {
         await purgeTrashApi(padId);
         showToast(`Pad ${padId} 已彻底删除`);
-        loadTrash();
+        await loadTrash();
       } catch (e) {
         showToast(e.message, 'error');
-        loadTrash();
+        await loadTrash();
       }
     }
   );

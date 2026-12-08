@@ -1,20 +1,14 @@
 'use strict';
 
 const express = require('express');
-const rateLimit = require('express-rate-limit');
-const { checkOrigin } = require('../middlewares/security');
+const { checkOrigin, createRateLimiter } = require('../middlewares/security');
 const { isAdmin } = require('../middlewares/auth');
-const { UnauthorizedError, ForbiddenError } = require('../utils/errors');
+const { UnauthorizedError, ForbiddenError, NotFoundError } = require('../utils/errors');
 const { validate } = require('../middlewares/validate');
 const { RedeemPassphraseSchema } = require('../validators/writeAccess');
 
-const redeemLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 10,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many passphrase attempts.' },
-});
+const redeemLimiter = createRateLimiter(15 * 60 * 1000, 10, 'Too many passphrase attempts.');
+const membersAdminLimiter = createRateLimiter(15 * 60 * 1000, 20, 'Too many admin requests.');
 
 /**
  * Write-access gate endpoints (mounted at /api/write-access):
@@ -79,6 +73,7 @@ function createWriteAccessRouter(writeAccessService: any) {
  */
 function createMembersRouter(writeAccessService: any, store: any) {
   const router = express.Router();
+  router.use(membersAdminLimiter);
 
   router.get('/', (req: any, res: any, next: any) => {
     try {
@@ -92,7 +87,7 @@ function createMembersRouter(writeAccessService: any, store: any) {
   router.post('/:code/write', checkOrigin, (req: any, res: any, next: any) => {
     try {
       if (!isAdmin(req)) throw ForbiddenError('Admin token required');
-      if (!store.userExists(req.params.code)) throw UnauthorizedError('Unknown member');
+      if (!store.userExists(req.params.code)) throw NotFoundError('Unknown member');
       const grant = writeAccessService.grantTrusted(req.params.code, req.userId || null);
       res.json({ ok: true, grant });
     } catch (e) {

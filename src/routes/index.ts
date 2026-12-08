@@ -1,7 +1,6 @@
 'use strict';
 
-const rateLimit = require('express-rate-limit');
-const { checkOrigin, extractPadTokens } = require('../middlewares/security');
+const { checkOrigin, createRateLimiter, extractPadTokens } = require('../middlewares/security');
 const { requireWriteAccess } = require('../middlewares/writeAccess');
 
 const createAuthRouter = require('./auth');
@@ -13,13 +12,7 @@ const createConvertRouter = require('./convert');
 const createHealthRouter = require('./health');
 const { createWriteAccessRouter, createMembersRouter } = require('./writeAccess');
 
-const uploadLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 20,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many uploads.' },
-});
+const uploadLimiter = createRateLimiter(15 * 60 * 1000, 20, 'Too many uploads.');
 
 function mountRoutes(
   app: any,

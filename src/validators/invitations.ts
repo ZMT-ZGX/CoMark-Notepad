@@ -1,17 +1,14 @@
 'use strict';
 
-import { z } from 'zod';
+import { s } from './schema';
 
-const CreateInvitationSchema = z.object({
-  maxUses: z.number().int().min(0).default(1),
-  expiresInHours: z.number().positive().optional(),
+const CreateInvitationSchema = s.object({
+  maxUses: s.number().int().min(0).max(10000).default(1),
+  expiresInHours: s.number().positive().max(87600).optional(),
 });
 
-const RedeemInvitationSchema = z.object({
-  token: z.string().min(1),
+const RedeemInvitationSchema = s.object({
+  token: s.string().min(1).max(512),
 });
-
-export type CreateInvitationInput = z.infer<typeof CreateInvitationSchema>;
-export type RedeemInvitationInput = z.infer<typeof RedeemInvitationSchema>;
 
 export { CreateInvitationSchema, RedeemInvitationSchema };

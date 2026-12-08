@@ -1,5 +1,7 @@
 'use strict';
 
+const { BadRequestError } = require('./errors');
+
 /**
  * Pad titles (docs/batch-2026-12-titles-images-drill.md §2).
  *
@@ -58,6 +60,10 @@ function derivePadTitle(text: string): string | null {
  * which hands the pad back to the derived one.
  */
 function normalizePadTitle(raw: string): string | null {
+  // Fast guard against multi-MB payloads before regex / code-point iteration.
+  if (raw.length > 512) {
+    throw BadRequestError('Title too long');
+  }
   return (
     raw
       .replace(/[\u0000-\u001f\u007f]/g, ' ')
@@ -71,4 +77,4 @@ function titleLength(title: string): number {
   return Array.from(title).length;
 }
 
-module.exports = { DERIVED_TITLE_MAX, TITLE_MAX, derivePadTitle, normalizePadTitle, titleLength };
+module.exports = { TITLE_MAX, derivePadTitle, normalizePadTitle, titleLength };

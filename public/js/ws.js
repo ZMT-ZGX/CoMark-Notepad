@@ -9,11 +9,12 @@
  * public/js/. Callers import them from their dedicated modules directly.
  */
 
-import { state, $, showToast, getPadToken, getPadSync, upsertLocalFile, removeLocalFile } from './core.js';
-import { refreshPads, loadPadContent } from './pads.js';
+import { state, $, showToast, getPadToken, getPadSync, findPad, upsertLocalFile, removeLocalFile, refreshConvertibleExts } from './core.js';
+import { refreshPads, loadPadContent, handleUnavailablePad } from './pads.js';
 import { addFileToList, removeFileFromList, updateFilesEmpty } from './files.js';
 import { showUnlockModal } from './modals.js';
-import { applyRemoteText, applyRemotePatch, applyPatchNack, applyTextState, flushPatchQueue, showOfflineBanner, hideOfflineBanner, ackInflight, requeueInflight } from './text-sync.js';
+import { applyRemoteText, applyRemotePatch, applyPatchNack, flushPatchQueue, showOfflineBanner, hideOfflineBanner, ackInflight, requeueInflight } from './text-sync.js';
+import { fetchMe, registerUser, loadConvertCapabilities } from './server.js';
 import { handleWriteDenied } from './write-access.js';
 import { handlePresenceMessage, handlePresenceRequest, resetPresence } from './presence.js';
 
@@ -57,8 +58,6 @@ export function reconnectNow() {
 
 // --- Identity (kept here because it touches state init + pads + ws) ---
 
-import { fetchMe, registerUser } from './server.js';
-
 export async function initIdentity() {
   try { state.userCode = sessionStorage.getItem('userCode') || null; } catch {}
   try {
@@ -78,8 +77,6 @@ export async function initIdentity() {
 }
 
 export async function loadConvertCapabilitiesUI() {
-  const { loadConvertCapabilities } = await import('./server.js');
-  const { refreshConvertibleExts } = await import('./core.js');
   const data = await loadConvertCapabilities();
   if (!data) return;
   if (Array.isArray(data.extensions)) {
@@ -94,71 +91,74 @@ export async function loadConvertCapabilitiesUI() {
 // --- WebSocket connection ---
 
 export function connectWS() {
-  if (state.ws) {
-    try { state.ws.close(); } catch {}
-    state.ws = null;
-  }
   if (state.reconnectTimer) {
     clearTimeout(state.reconnectTimer);
     state.reconnectTimer = null;
   }
+  if (state.ws) {
+    const oldWs = state.ws;
+    oldWs._stopped = true;
+    state.ws = null;
+    try { oldWs.close(); } catch {}
+  }
+
+  const targetPadId = state.currentPadId;
+  if (targetPadId == null || !findPad(targetPadId)) return;
 
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const padToken = getPadToken(state.currentPadId);
-  const params = new URLSearchParams({ pad: String(state.currentPadId) });
+  const padToken = getPadToken(targetPadId);
+  const params = new URLSearchParams({ pad: String(targetPadId) });
   const newWs = new WebSocket(`${proto}//${location.host}/?${params}`);
-  newWs.padId = state.currentPadId; // remember which pad this socket belongs to
+  newWs.padId = targetPadId; // remember which pad this socket belongs to
+  newWs._stopped = false;
   state.ws = newWs;
 
   newWs.onopen = () => {
-    if (state.ws !== newWs) return;
+    if (state.ws !== newWs || newWs._stopped) return;
     // Send padToken as first message instead of URL param to avoid log exposure
     if (padToken) newWs.send(JSON.stringify({ type: 'auth', padToken }));
     state.reconnectAttempts = 0;
     $('#status').className = 'status online';
     $('#status').title = 'Connected';
     stopReconnectCountdown();
-    if (reconnectWasOffline) {
-      reconnectWasOffline = false;
-      hideOfflineBanner();
-      const bannerText = $('#offline-banner-text');
-      if (bannerText) bannerText.textContent = '网络已断开，正在本地保存...';
-      showToast('已恢复同步', 'success');
-    }
-    // Do NOT flush the offline queue / load body here — wait for the server's
-    // `hello` (which proves auth succeeded). Flushing before `hello` on a
-    // locked pad with an invalid unlock token would leak the queue and then
-    // lose it (P1 #2).
+    // Do NOT announce recovery or flush queue before `hello` proves auth succeeded.
   };
 
   newWs.onmessage = (e) => {
-    if (state.ws !== newWs) return;
+    if (state.ws !== newWs || newWs._stopped) return;
     let msg;
     try { msg = JSON.parse(e.data); } catch { console.warn('Malformed WebSocket message:', e.data); return; }
+    const socketPadId = newWs.padId;
     switch (msg.type) {
-      case 'hello':
+      case 'hello': {
         state.wsId = msg.wsId;
-        // Auth confirmed (incl. locked-pad unlock token): safe to flush the
-        // offline queue now (P1 #2). Do not race a queued write with a stale
-        // GET snapshot; the patch ACK carries the authoritative body.
-        const helloSync = getPadSync(state.currentPadId);
-        const hasPending = state.getPatchQueue(state.currentPadId).length > 0
+        if (reconnectWasOffline) {
+          reconnectWasOffline = false;
+          hideOfflineBanner();
+          const bannerText = $('#offline-banner-text');
+          if (bannerText) bannerText.textContent = '网络已断开，正在本地保存...';
+          showToast('已恢复同步', 'success');
+        }
+        // Auth confirmed: safe to flush the offline queue for socketPadId.
+        const helloSync = getPadSync(socketPadId);
+        const hasPending = state.getPatchQueue(socketPadId).length > 0
           || !!helloSync.inflight
           || (helloSync.pendingTarget !== null && helloSync.pendingTarget !== helloSync.lastSyncedText);
-        if (hasPending) flushPatchQueue();
-        else loadPadContent();
+        if (hasPending) flushPatchQueue(socketPadId);
+        else if (socketPadId === state.currentPadId) loadPadContent();
         break;
+      }
       case 'patch-ack':
-        if (typeof msg.seq === 'number') ackInflight(msg.seq, state.currentPadId, msg.textVersion);
+        if (typeof msg.seq === 'number') ackInflight(msg.seq, socketPadId, msg.textVersion);
         break;
       case 'patch-nack':
-        if (msg.padId === state.currentPadId) {
-          applyPatchNack(msg.text, msg.textVersion);
+        if (msg.padId === socketPadId) {
+          applyPatchNack(msg.text, msg.textVersion, socketPadId, msg.reason);
         }
         break;
       case 'patch':
         if (msg.padId === state.currentPadId && msg.senderId !== state.wsId) {
-          applyRemotePatch(msg.data, msg.textVersion, state.currentPadId, msg.text, msg.operationId);
+          applyRemotePatch(msg.data, msg.textVersion, state.currentPadId, msg.operationId);
         }
         break;
       case 'text-update':
@@ -189,8 +189,11 @@ export function connectWS() {
         break;
       case 'pad-created':
       case 'pad-updated':
-      case 'pad-deleted':
         refreshPads();
+        break;
+      case 'pad-deleted':
+        if (msg.padId === state.currentPadId) void handleUnavailablePad(msg.padId);
+        else refreshPads();
         break;
       case 'pad-restored':
         // A pad came back from the trash (possibly restored by a peer):
@@ -202,26 +205,40 @@ export function connectWS() {
   };
 
   newWs.onclose = (e) => {
-    if (state.ws !== newWs) return;
+    if (state.ws !== newWs || newWs._stopped) return;
     // Fold any in-flight / unsent edits back into the offline queue for THIS
-    // socket's pad before reconnecting, so a dropped connection can't lose
-    // local typing — and (on a pad switch) the old socket can't fold its
-    // in-flight patch into the newly-active pad (P1 #3).
+    // socket's pad before reconnecting.
     try { requeueInflight(newWs.padId); } catch {}
     resetPresence();
     $('#status').className = 'status offline';
     $('#status').title = 'Disconnected - reconnecting...';
     $('#online-count').textContent = '0';
     state.wsId = null;
-    if (e.code === 4400) { showToast('Connection rejected by server', 'error'); return; }
-    if (e.code === 4403) {
-      if (!$('#unlock-modal').hidden) return;
-      showUnlockModal(state.currentPadId);
+    if (e.code === 4400) {
+      newWs._stopped = true;
+      showToast('Connection rejected by server', 'error');
       return;
     }
-    if (e.code === 4401) { showToast('No access to this pad', 'error'); refreshPads(); return; }
-    if (e.code === 4404) { showToast('该 Pad 已被移到回收站或不存在', 'error'); refreshPads(); return; }
+    if (e.code === 4403) {
+      newWs._stopped = true;
+      if (!$('#unlock-modal').hidden) return;
+      showUnlockModal(newWs.padId);
+      return;
+    }
+    if (e.code === 4401) {
+      newWs._stopped = true;
+      showToast('No access to this pad', 'error');
+      void handleUnavailablePad(newWs.padId);
+      return;
+    }
+    if (e.code === 4404) {
+      newWs._stopped = true;
+      showToast('该 Pad 已被移到回收站或不存在', 'error');
+      void handleUnavailablePad(newWs.padId);
+      return;
+    }
     if (e.code === 4405) {
+      newWs._stopped = true;
       // Write access required / expired — prompt for a passphrase, do not
       // auto-reconnect (the reconnect loop would just hit the same gate).
       handleWriteDenied();
@@ -237,5 +254,9 @@ export function connectWS() {
     state.reconnectTimer = setTimeout(connectWS, delay);
   };
 
-  newWs.onerror = () => newWs.close();
+  newWs.onerror = () => {
+    if (!newWs._stopped) {
+      try { newWs.close(); } catch {}
+    }
+  };
 }

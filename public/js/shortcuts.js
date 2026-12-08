@@ -10,25 +10,11 @@ import { createPad, switchPad } from './pads.js';
 import { showPasswordModal } from './modals.js';
 import { toggleInviteModal } from './invitation.js';
 import { sendTextNow } from './text-sync.js';
-import { closeAllModals } from './modal-manager.js';
+import { hasOpenModal } from './modal-manager.js';
 import { exportMarkdown } from './export.js';
 import { openPadPreview } from './preview.js';
 import { toggleSearch } from './search.js';
-
-/* global hotkeys */
-
-/**
- * @typedef {typeof hotkeys} HotkeysFn
- */
-
-/**
- * Focus the textarea and place cursor at the end.
- */
-function focusEditor() {
-  const ta = $('#text-input');
-  ta.focus();
-  ta.setSelectionRange(ta.value.length, ta.value.length);
-}
+import { isReadOnly } from './write-access.js';
 
 /**
  * Toggle the file-search input.
@@ -49,83 +35,75 @@ function toggleFileSearch() {
  * @param {HotkeysFn} hotkeysFn
  */
 export function initShortcuts(hotkeysFn) {
-  // The hotkeys-js global is loaded from a CDN <script>. If it failed to load
-  // (e.g. blocked by CSP), skip silently instead of throwing and aborting the
-  // whole app init chain.
   if (typeof hotkeysFn !== 'function') {
     console.warn('hotkeys-js not available; keyboard shortcuts disabled');
     return;
   }
-  // Allow hotkeys to fire even when focus is inside <input> / <textarea>.
-  // This is essential for Ctrl+S (save), Ctrl+E (export), etc.
+  // Allow modifier-combo shortcuts inside <input> / <textarea>.
   hotkeysFn.filter = (event) => {
     const tag = event.target?.tagName;
-    // Always allow processing — individual handlers decide what to do.
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
-      // Allow modifier-combo shortcuts AND Escape inside text fields.
-      return event.ctrlKey || event.metaKey || event.altKey || event.key === 'Escape';
+      return event.ctrlKey || event.metaKey || event.altKey;
     }
     return true;
   };
 
-  // ── Pad management ──────────────────────────────────────────────
-
   // Ctrl/Cmd + N  →  New pad
   hotkeysFn('ctrl+n, command+n', (e) => {
     e.preventDefault();
+    if (hasOpenModal()) return;
+    if (isReadOnly()) { showToast('只读模式下无法新建手记', 'error'); return; }
     createPad();
   });
 
   // Ctrl/Cmd + S  →  Force-save current text (skip debounce)
-  hotkeysFn('ctrl+s, command+s', (e) => {
+  hotkeysFn('ctrl+s, command+s', async (e) => {
     e.preventDefault();
+    if (hasOpenModal()) return;
+    if (state.currentPadId == null) return;
+    if (isReadOnly()) { showToast('只读模式下无法保存', 'error'); return; }
     if (state.sendTimeout) {
       clearTimeout(state.sendTimeout);
       state.sendTimeout = null;
     }
-    sendTextNow();
+    await sendTextNow();
     showToast('Saved', 'success');
   });
 
   // Ctrl/Cmd + E  →  Export as Markdown
   hotkeysFn('ctrl+e, command+e', (e) => {
     e.preventDefault();
+    if (hasOpenModal()) return;
     exportMarkdown();
   });
-
-  // ── Modal shortcuts ─────────────────────────────────────────────
 
   // Ctrl/Cmd + I  →  Toggle invite modal
   hotkeysFn('ctrl+i, command+i', (e) => {
     e.preventDefault();
+    if (hasOpenModal()) return;
     toggleInviteModal();
   });
 
   // Ctrl/Cmd + L  →  Set / change password
   hotkeysFn('ctrl+l, command+l', (e) => {
     e.preventDefault();
+    if (hasOpenModal()) return;
+    if (isReadOnly()) { showToast('只读模式下无法设置口令', 'error'); return; }
     const pad = state.pads.find((p) => p.id === state.currentPadId);
     if (pad) showPasswordModal(pad.hasPassword ? 'change' : 'set');
   });
 
-  // Escape  →  Close all modals
-  hotkeysFn('escape', (e) => {
-    e.preventDefault();
-    closeAllModals();
-  });
-
-  // ── File shortcuts ──────────────────────────────────────────────
-
   // Ctrl/Cmd + U  →  Upload file (open file picker)
   hotkeysFn('ctrl+u, command+u', (e) => {
     e.preventDefault();
+    if (hasOpenModal()) return;
+    if (isReadOnly()) { showToast('只读模式下无法上传文件', 'error'); return; }
     $('#file-input')?.click();
   });
 
   // Ctrl/Cmd + F  →  Toggle file search
   hotkeysFn('ctrl+f, command+f', (e) => {
-    // Only intercept when the file section is visible (not in textarea).
-    if (document.activeElement === $('#text-input')) return;
+    if (document.activeElement === $('#text-input') || hasOpenModal()) return;
     e.preventDefault();
     toggleFileSearch();
   });
@@ -133,37 +111,39 @@ export function initShortcuts(hotkeysFn) {
   // Ctrl/Cmd + Shift + F  →  Full-text pad search (FTS5)
   hotkeysFn('ctrl+shift+f, command+shift+f', (e) => {
     e.preventDefault();
+    if (hasOpenModal()) return;
     toggleSearch();
   });
 
   // Ctrl/Cmd + Shift + P  →  Preview current pad body as Markdown
   hotkeysFn('ctrl+shift+p, command+shift+p', (e) => {
     e.preventDefault();
+    if (hasOpenModal()) return;
     openPadPreview();
   });
 
-  // ── Pad switching: Ctrl/Cmd + 1-9 ──────────────────────────────
-
+  // Pad switching: Ctrl/Cmd + 1-9
   for (let i = 1; i <= 9; i++) {
     hotkeysFn(`ctrl+${i}, command+${i}`, (e) => {
       e.preventDefault();
+      if (hasOpenModal()) return;
       if (i <= state.pads.length) {
         switchPad(state.pads[i - 1].id);
       }
     });
   }
 
-  // ── Misc ────────────────────────────────────────────────────────
-
   // Ctrl/Cmd + ,  →  Toggle theme
   hotkeysFn('ctrl+,, command+,', (e) => {
     e.preventDefault();
+    if (hasOpenModal()) return;
     $('#theme-toggle')?.click();
   });
 
   // Ctrl/Cmd + K  →  Show keyboard shortcuts help
   hotkeysFn('ctrl+k, command+k', (e) => {
     e.preventDefault();
+    if (hasOpenModal()) return;
     showShortcutsHelp();
   });
 }
@@ -188,16 +168,18 @@ function showShortcutsHelp() {
     [`${mod}+K`, '查看快捷键'],
     ['Esc', '关闭弹窗'],
   ];
-  const html = shortcuts
-    .map(([key, desc]) => `<b>${key}</b>  ${desc}`)
-    .join('<br>');
+  const frag = document.createDocumentFragment();
+  shortcuts.forEach(([key, desc], idx) => {
+    if (idx > 0) frag.appendChild(document.createElement('br'));
+    const b = document.createElement('b');
+    b.textContent = key;
+    frag.append(b, document.createTextNode(`  ${desc}`));
+  });
   const toast = $('#toast');
-  toast.innerHTML = html;
-  toast.classList.add('shortcuts');
-  toast.classList.add('show');
+  toast.replaceChildren(frag);
+  toast.className = 'toast shortcuts show';
   clearTimeout(state.toastTimer);
   state.toastTimer = setTimeout(() => {
-    toast.classList.remove('show');
-    toast.classList.remove('shortcuts');
+    toast.classList.remove('show', 'shortcuts');
   }, 5000);
 }

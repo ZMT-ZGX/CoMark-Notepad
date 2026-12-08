@@ -59,9 +59,42 @@ function getPristineFetch() {
 }
 
 /**
- * Spawn a real server subprocess (tsx, TypeScript) on a random port with a
- * temp DATA_DIR. Resolves once the boot log reports the port; rejects on
- * early exit or after `timeoutMs`.
+ * Use compiled `dist/server.js` whenever it is newer than every `.ts` source
+ * under `src/`, cutting per-process boot overhead by ~3x; fall back to `tsx`
+ * if `dist/` is missing or stale.
+ */
+function newestTsMtime(dir) {
+  let max = 0;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const sub = newestTsMtime(full);
+      if (sub > max) max = sub;
+    } else if (entry.name.endsWith('.ts')) {
+      const mtime = fs.statSync(full).mtimeMs;
+      if (mtime > max) max = mtime;
+    }
+  }
+  return max;
+}
+
+function resolveServerArgs() {
+  const distServer = path.join(PROJECT_DIR, 'dist', 'server.js');
+  try {
+    const distMtime = fs.statSync(distServer).mtimeMs;
+    if (distMtime >= newestTsMtime(path.join(PROJECT_DIR, 'src'))) {
+      return [distServer];
+    }
+  } catch {}
+  return [require.resolve('tsx/cli'), 'src/server.ts'];
+}
+
+const SERVER_SPAWN_ARGS = resolveServerArgs();
+
+/**
+ * Spawn a real server subprocess (compiled `dist/server.js` when fresh, else `tsx`)
+ * on a random port with a temp DATA_DIR. Resolves once the boot log reports
+ * the port; rejects on early exit or after `timeoutMs`.
  *
  * WS_ALLOW_NO_ORIGIN=true opts into the no-Origin escape hatch in
  * src/config.ts: the harnesses are scripted (non-browser) WS clients that do
@@ -72,7 +105,7 @@ function spawnServer(extraEnv = {}, { label = 'notepad', timeoutMs = 5000 } = {}
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), `comark-${label}-`));
 
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [require.resolve('tsx/cli'), 'src/server.ts'], {
+    const child = spawn(process.execPath, SERVER_SPAWN_ARGS, {
       cwd: PROJECT_DIR,
       env: { ...process.env, PORT: '0', DATA_DIR: dataDir, WS_ALLOW_NO_ORIGIN: 'true', ...extraEnv },
       stdio: ['ignore', 'pipe', 'pipe'],

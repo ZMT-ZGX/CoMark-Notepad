@@ -1,6 +1,6 @@
 'use strict';
 
-import type { DataStore, Broadcast, CoMarkWebSocket } from '../types';
+import type { DataStore, CoMarkWebSocket } from '../types';
 const {
   NotFoundError,
   ForbiddenError,
@@ -13,16 +13,13 @@ const { safeClose } = require('../ws/close');
 
 class InviteService {
   store: DataStore;
-  broadcast: Broadcast;
   getPadClients: ((padId: number) => Set<CoMarkWebSocket> | undefined) | null;
 
   constructor(
     store: DataStore,
-    broadcast: Broadcast,
     getPadClients: ((padId: number) => Set<CoMarkWebSocket> | undefined) | null = null
   ) {
     this.store = store;
-    this.broadcast = broadcast;
     this.getPadClients = getPadClients;
   }
 
@@ -68,6 +65,9 @@ class InviteService {
       // max_uses cap; surface it as a clean "fully redeemed" error.
       if ((e as Error).message === 'INVITE_LIMIT_REACHED') {
         throw GoneError('Invitation fully redeemed');
+      }
+      if ((e as Error).message === 'GRANT_ALREADY_EXISTS') {
+        throw ConflictError('Already have access from this inviter');
       }
       throw e;
     }

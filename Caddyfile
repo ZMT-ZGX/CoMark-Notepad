@@ -12,7 +12,7 @@ notepad.example.com {
 	# Must be >= CONVERT_MAX_BYTES (default 100MB) or large uploads are
 	# rejected by the proxy before the app ever sees them.
 	request_body {
-		max_size 100MB
+		max_size 105MiB
 	}
 
 	reverse_proxy comark-notepad:8000 {

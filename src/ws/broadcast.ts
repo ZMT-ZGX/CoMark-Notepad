@@ -18,23 +18,31 @@ function encodeFrame(data: any): Buffer {
   return Buffer.from(JSON.stringify(data), 'utf8');
 }
 
-function toPad(padId: number, data: any, excludeWsId?: string | null): void {
+function toPad(
+  padId: number,
+  data: any,
+  excludeWsId?: string | null,
+  filter?: (ws: CoMarkWebSocket) => boolean
+): void {
   const set = connections.getPadClients(padId);
   if (!set || set.size === 0) return;
   const msg = encodeFrame(data);
-  const items = Array.from(set) as CoMarkWebSocket[];
-  for (let i = 0; i < items.length; i++) {
-    const ws = items[i];
+  let dead: CoMarkWebSocket[] | null = null;
+  for (const ws of set as Set<CoMarkWebSocket>) {
     if (excludeWsId && ws.clientId === excludeWsId) continue;
+    if (filter && !filter(ws)) continue;
     if (ws.readyState !== 1) {
-      connections.remove(ws);
+      (dead ??= []).push(ws);
       continue;
     }
     try {
       ws.send(msg, { binary: false });
     } catch {
-      connections.remove(ws);
+      (dead ??= []).push(ws);
     }
+  }
+  if (dead) {
+    for (const ws of dead) connections.remove(ws);
   }
 }
 
