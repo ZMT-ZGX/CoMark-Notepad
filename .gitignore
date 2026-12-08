@@ -12,6 +12,7 @@ db.bak.pre-phase5/
 .env.*
 !.env.example
 *.png
+!docs/screenshots/*.png
 converter/.venv/
 CLAUDE.md
 *.bak

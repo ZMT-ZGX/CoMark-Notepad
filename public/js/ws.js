@@ -149,7 +149,9 @@ export function connectWS() {
         break;
       }
       case 'patch-ack':
-        if (typeof msg.seq === 'number') ackInflight(msg.seq, socketPadId, msg.textVersion);
+        if (typeof msg.seq === 'number') {
+          ackInflight(msg.seq, socketPadId, msg.textVersion, msg.rebased ? msg.text : null);
+        }
         break;
       case 'patch-nack':
         if (msg.padId === socketPadId) {

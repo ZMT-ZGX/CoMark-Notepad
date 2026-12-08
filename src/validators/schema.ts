@@ -123,6 +123,71 @@ class NumberField implements FieldValidator {
   }
 }
 
+class BooleanField implements FieldValidator {
+  _isOptional = false;
+  _isNullable = false;
+  _hasDefault = false;
+  _defaultValue: unknown = undefined;
+
+  optional(): this {
+    this._isOptional = true;
+    return this;
+  }
+
+  nullable(): this {
+    this._isNullable = true;
+    return this;
+  }
+
+  _parse(value: unknown): { ok: true; value: unknown } | { ok: false; message: string } {
+    if (typeof value !== 'boolean') return { ok: false, message: 'Expected boolean' };
+    return { ok: true, value };
+  }
+}
+
+class StringArrayField implements FieldValidator {
+  _isOptional = false;
+  _isNullable = false;
+  _hasDefault = false;
+  _defaultValue: unknown = undefined;
+  private _maxItems: number | null = null;
+  private _itemMax: number | null = null;
+
+  optional(): this {
+    this._isOptional = true;
+    return this;
+  }
+
+  maxItems(n: number): this {
+    this._maxItems = n;
+    return this;
+  }
+
+  itemMax(n: number): this {
+    this._itemMax = n;
+    return this;
+  }
+
+  _parse(value: unknown): { ok: true; value: unknown } | { ok: false; message: string } {
+    if (!Array.isArray(value)) return { ok: false, message: 'Expected array' };
+    if (this._maxItems !== null && value.length > this._maxItems) {
+      return { ok: false, message: `Expected at most ${this._maxItems} items` };
+    }
+    const out: string[] = [];
+    for (let i = 0; i < value.length; i++) {
+      const item = value[i];
+      if (typeof item !== 'string') {
+        return { ok: false, message: `Expected string at index ${i}` };
+      }
+      if (this._itemMax !== null && item.length > this._itemMax) {
+        return { ok: false, message: `String at index ${i} exceeds max length ${this._itemMax}` };
+      }
+      out.push(item);
+    }
+    return { ok: true, value: out };
+  }
+}
+
 function object(shape: Record<string, FieldValidator>) {
   const entries = Object.entries(shape);
   return {
@@ -169,6 +234,8 @@ const s = {
   object,
   string: () => new StringField(),
   number: () => new NumberField(),
+  boolean: () => new BooleanField(),
+  stringArray: () => new StringArrayField(),
 };
 
 export { s };

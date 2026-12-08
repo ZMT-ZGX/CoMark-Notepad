@@ -8,6 +8,7 @@
 import { state, $, padAuthHeaders, findPad, getPadToken, showToast } from './core.js';
 import { openModal, closeModal } from './modal-manager.js';
 import { isInlineImageType } from './files.js';
+import { switchPad } from './pads.js';
 
 const PREVIEW_MARKDOWN_MAX_BYTES = 2 * 1024 * 1024;
 const MAX_PREVIEW_IMAGES = 50;
@@ -44,19 +45,19 @@ function isActive(preview) {
   return preview === activePreview && !$('#preview-modal').hidden;
 }
 
-async function fetchAttachmentBlobUrl(preview, src, padId) {
+async function fetchAttachmentBlobUrl(ctx, src, padId) {
   try {
     const res = await fetch(src, {
       headers: padAuthHeaders(padId),
-      signal: preview.controller.signal,
+      signal: ctx.controller.signal,
       redirect: 'error',
     });
     const mime = res.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
     if (!res.ok || !isInlineImageType(mime)) return null;
     const blob = await res.blob();
-    if (!isActive(preview)) return null;
+    if (!ctx.isActive()) return null;
     const url = URL.createObjectURL(blob);
-    preview.urls.push(url);
+    ctx.urls.push(url);
     return url;
   } catch (err) {
     if (err.name !== 'AbortError') console.warn('Could not load preview image', err);
@@ -64,19 +65,91 @@ async function fetchAttachmentBlobUrl(preview, src, padId) {
   }
 }
 
-async function loadAttachmentImages(preview, groups, padId) {
+async function loadAttachmentImages(ctx, groups, padId) {
   const entries = [...groups.entries()].slice(0, MAX_PREVIEW_IMAGES);
   let cursor = 0;
   async function worker() {
-    while (cursor < entries.length && isActive(preview)) {
+    while (cursor < entries.length && ctx.isActive()) {
       const [src, imgs] = entries[cursor++];
-      const url = await fetchAttachmentBlobUrl(preview, src, padId);
-      if (!url || !isActive(preview)) continue;
+      const url = await fetchAttachmentBlobUrl(ctx, src, padId);
+      if (!url || !ctx.isActive()) continue;
       for (const img of imgs) img.src = url;
     }
   }
   const workers = Array.from({ length: Math.min(IMAGE_LOAD_CONCURRENCY, entries.length) }, worker);
   await Promise.all(workers);
+}
+
+const WIKI_LINK_RE = /\[\[([^[\]\n]{1,64})\]\]/g;
+
+function findWikiTargetPad(target) {
+  const cleaned = target.trim();
+  if (!cleaned) return null;
+  const numMatch = /^#?(\d+)$/.exec(cleaned);
+  if (numMatch) {
+    const id = Number(numMatch[1]);
+    return findPad(id) || null;
+  }
+  const lower = cleaned.toLowerCase();
+  return (
+    state.pads.find(
+      (p) =>
+        (p.title && p.title.toLowerCase() === lower) ||
+        (p.explicitTitle && p.explicitTitle.toLowerCase() === lower)
+    ) || null
+  );
+}
+
+function hydrateWikiLinks(fragment, { onNavigate } = {}) {
+  const walker = document.createTreeWalker(fragment, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  let cur;
+  while ((cur = walker.nextNode())) {
+    const parent = cur.parentElement;
+    if (parent && parent.closest('a, code, pre')) continue;
+    if (cur.nodeValue && cur.nodeValue.includes('[[')) nodes.push(cur);
+  }
+  for (const textNode of nodes) {
+    const text = textNode.nodeValue;
+    WIKI_LINK_RE.lastIndex = 0;
+    let lastIndex = 0;
+    let match;
+    const frag = document.createDocumentFragment();
+    while ((match = WIKI_LINK_RE.exec(text))) {
+      if (match.index > lastIndex) {
+        frag.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+      }
+      const target = match[1].trim();
+      if (!target) {
+        frag.appendChild(document.createTextNode(match[0]));
+        lastIndex = match.index + match[0].length;
+        continue;
+      }
+      const targetPad = findWikiTargetPad(target);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'wiki-link' + (targetPad ? '' : ' is-missing');
+      btn.dataset.wikiTarget = target;
+      btn.textContent = `[[${target}]]`;
+      btn.title = targetPad ? `跳转到：${targetPad.title || `手记 ${targetPad.id}`}` : `未找到手记「${target}」`;
+      btn.addEventListener('click', () => {
+        const hit = findWikiTargetPad(target);
+        if (!hit) {
+          showToast(`未找到手记「${target}」`);
+          return;
+        }
+        onNavigate?.();
+        void switchPad(hit.id);
+      });
+      frag.appendChild(btn);
+      lastIndex = match.index + match[0].length;
+    }
+    if (lastIndex === 0) continue;
+    if (lastIndex < text.length) {
+      frag.appendChild(document.createTextNode(text.slice(lastIndex)));
+    }
+    textNode.parentNode.replaceChild(frag, textNode);
+  }
 }
 
 function isSafeLinkHref(href) {
@@ -102,14 +175,13 @@ function buildMarkedHtml(markdown) {
   return marked.parse(markdown, { async: false, renderer });
 }
 
-function renderMarkdown(preview, markdown, padId) {
-  if (!isActive(preview)) return;
-  const body = $('#preview-body');
-  body.className = 'preview-body';
+export function renderMarkdownInto(bodyEl, markdown, padId, ctx, options = {}) {
+  if (!ctx.isActive()) return;
+  bodyEl.className = options.bodyClass || 'preview-body';
   if (typeof marked === 'undefined' || typeof DOMPurify === 'undefined') {
     const plain = document.createElement('pre');
     plain.textContent = markdown;
-    body.replaceChildren(plain);
+    bodyEl.replaceChildren(plain);
     return;
   }
 
@@ -151,6 +223,8 @@ function renderMarkdown(preview, markdown, padId) {
       /^(?:(?:https?|mailto):|data:image\/(?:png|jpeg|gif|webp|avif);base64,[A-Za-z0-9+/=]+$|\/(?!\/)|#(?!\/(?:pad\/|trash\b))|[^:/?#\s]+(?:[/?#]|$))/i,
   });
 
+  hydrateWikiLinks(fragment, { onNavigate: options.onNavigate });
+
   for (const a of fragment.querySelectorAll('a')) {
     const href = a.getAttribute('href');
     if (!href || !isSafeLinkHref(href)) {
@@ -185,9 +259,21 @@ function renderMarkdown(preview, markdown, padId) {
       img.removeAttribute('src');
     }
   }
-  body.replaceChildren(fragment);
-  buildToc(body, $('#preview-toc'));
-  if (attachmentGroups.size > 0) void loadAttachmentImages(preview, attachmentGroups, padId);
+  bodyEl.replaceChildren(fragment);
+  if (options.tocEl) buildToc(bodyEl, options.tocEl);
+  if (attachmentGroups.size > 0) void loadAttachmentImages(ctx, attachmentGroups, padId);
+}
+
+function renderMarkdown(preview, markdown, padId) {
+  const ctx = {
+    isActive: () => isActive(preview),
+    urls: preview.urls,
+    controller: preview.controller,
+  };
+  renderMarkdownInto($('#preview-body'), markdown, padId, ctx, {
+    tocEl: $('#preview-toc'),
+    onNavigate: closeMarkdownPreview,
+  });
 }
 
 export async function openMarkdownPreview(file) {

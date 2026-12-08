@@ -49,11 +49,23 @@ export async function createPadApi() {
 }
 
 export async function renamePadApi(padId, title) {
+  return updatePadMetaApi(padId, { title }, '重命名失败');
+}
+
+export async function updatePadMetaApi(padId, patch, errMsg = '更新属性失败') {
   const headers = withAdminHeader(padAuthHeaders(padId, { 'Content-Type': 'application/json' }));
   return requestJson(
     `/api/pads/${encodeURIComponent(padId)}`,
-    { method: 'PATCH', headers, body: JSON.stringify({ title }) },
-    '重命名失败'
+    { method: 'PATCH', headers, body: JSON.stringify(patch) },
+    errMsg
+  );
+}
+
+export async function searchPadsApi(query, signal) {
+  return requestJson(
+    `/api/search?q=${encodeURIComponent(query)}`,
+    { headers: padAuthHeaders(), signal },
+    '搜索失败'
   );
 }
 

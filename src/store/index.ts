@@ -21,6 +21,10 @@ interface DbModule {
     create(pad: any): any;
     updateText(id: number, text: string): any;
     updateTitle(id: number, title: string | null): any;
+    updateMeta(
+      id: number,
+      patch: { title?: string | null; folder?: string | null; tags?: string[]; pinned?: boolean }
+    ): any;
     updatePassword(id: number, hash: string | null, expectedHash?: string | null): any;
     remove(id: number): void;
     purgeTrashedPad(id: number): {
@@ -109,6 +113,12 @@ class SqliteDataStore implements DataStore {
   }
   updatePadTitle(id: number, title: string | null) {
     return this.db.pads.updateTitle(id, title);
+  }
+  updatePadMeta(
+    id: number,
+    patch: { title?: string | null; folder?: string | null; tags?: string[]; pinned?: boolean }
+  ) {
+    return this.db.pads.updateMeta(id, patch);
   }
   updatePadPassword(id: number, hash: string | null, expectedHash?: string | null) {
     return this.db.pads.updatePassword(id, hash, expectedHash);

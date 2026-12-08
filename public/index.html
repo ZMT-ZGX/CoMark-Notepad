@@ -6,11 +6,9 @@
     <meta name="theme-color" content="#f8f9fa" />
     <meta name="mobile-web-app-capable" content="yes" />
     <title>协同研读手记 · CoMark</title>
-    <link
-      rel="icon"
-      href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22><rect width=%2232%22 height=%2232%22 rx=%228%22 fill=%22%231a73e8%22/><path d=%22M9 11h14M9 16h14M9 21h9%22 stroke=%22%23ffffff%22 stroke-width=%222.4%22 stroke-linecap=%22round%22/></svg>"
-    />
-    <link rel="stylesheet" href="style.css?v=28" />
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="stylesheet" href="style.css?v=29" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   </head>
@@ -56,6 +54,24 @@
           <span id="online-count">1</span>
         </div>
         <div id="presence-list" class="presence-list" aria-live="polite"></div>
+        <button
+          id="organizer-btn"
+          class="search-btn"
+          data-testid="organizer-btn"
+          aria-expanded="false"
+          title="手记目录与标签（Ctrl/⌘+Shift+O）"
+        >
+          <svg
+            width="15"
+            height="15"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+          >
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+          </svg>
+        </button>
         <button id="search-btn" class="search-btn" title="搜索手记（Ctrl+Shift+F）">
           <svg
             width="15"
@@ -176,14 +192,83 @@
       </div>
     </header>
 
+    <aside id="organizer-drawer" class="organizer-drawer" aria-label="手记组织目录" hidden>
+      <div class="organizer-header">
+        <span class="organizer-title">手记目录</span>
+        <button
+          id="organizer-close"
+          type="button"
+          class="organizer-close"
+          aria-label="关闭手记目录"
+        >
+          ×
+        </button>
+      </div>
+      <div class="organizer-controls">
+        <input
+          id="organizer-filter"
+          type="search"
+          class="organizer-filter"
+          placeholder="筛选标题、分组、标签或编号…"
+          autocomplete="off"
+        />
+        <div id="organizer-tags" class="organizer-tags" hidden></div>
+      </div>
+      <div id="organizer-list" class="organizer-list"></div>
+      <div id="organizer-backlinks" class="organizer-backlinks"></div>
+    </aside>
+
     <main>
       <div class="notepad-card">
-        <textarea
-          id="text-input"
-          data-testid="editor"
-          placeholder="开始写"
-          spellcheck="false"
-        ></textarea>
+        <div
+          id="editor-toolbar"
+          class="editor-toolbar"
+          role="toolbar"
+          aria-label="Markdown 格式工具栏"
+        >
+          <button type="button" class="tb-btn" data-md-action="heading" title="标题级别">H</button>
+          <button type="button" class="tb-btn" data-md-action="bold" title="粗体 (Ctrl/⌘+B)"><b>B</b></button>
+          <button type="button" class="tb-btn" data-md-action="italic" title="斜体"><i>I</i></button>
+          <button type="button" class="tb-btn" data-md-action="strike" title="删除线"><s>S</s></button>
+          <button type="button" class="tb-btn tb-mono" data-md-action="code" title="行内代码">`</button>
+          <button type="button" class="tb-btn tb-mono" data-md-action="codeblock" title="代码块">&lt;/&gt;</button>
+          <button type="button" class="tb-btn" data-md-action="ul" title="无序列表">•</button>
+          <button type="button" class="tb-btn" data-md-action="task" title="任务清单 (Ctrl/⌘+/)">☑</button>
+          <button type="button" class="tb-btn" data-md-action="quote" title="引用块">&gt;</button>
+          <button type="button" class="tb-btn" data-md-action="link" title="插入链接">🔗</button>
+          <button type="button" class="tb-btn" data-md-action="table" title="插入表格">▦</button>
+          <span class="tb-sep" aria-hidden="true"></span>
+          <button
+            id="split-preview-btn"
+            type="button"
+            class="tb-btn tb-split-btn"
+            data-testid="split-preview-btn"
+            aria-pressed="false"
+            title="分栏实时预览 (Ctrl/⌘+Shift+V)"
+          >
+            分栏预览
+          </button>
+        </div>
+        <div id="editor-workspace" class="editor-workspace">
+          <div class="editor-pane">
+            <textarea
+              id="text-input"
+              data-testid="editor"
+              placeholder="开始写"
+              spellcheck="false"
+            ></textarea>
+            <div
+              id="wiki-autocomplete"
+              class="wiki-autocomplete"
+              role="listbox"
+              aria-label="插入手记双链"
+              hidden
+            ></div>
+          </div>
+          <div id="split-preview-pane" class="split-preview-pane" hidden>
+            <div id="split-preview-body" class="preview-body"></div>
+          </div>
+        </div>
         <div class="notepad-footer">
           <span id="text-stats" class="text-stats">0 字 · 1 行</span>
           <span id="remote-hint" class="remote-hint" hidden
@@ -268,6 +353,38 @@
         <div class="modal-actions">
           <button id="pad-rename-cancel" class="modal-btn cancel" type="button">取消</button>
           <button id="pad-rename-submit" class="modal-btn confirm" type="submit">保存</button>
+        </div>
+      </form>
+    </div>
+
+    <div id="pad-meta-modal" class="modal-overlay" aria-labelledby="pad-meta-title" hidden>
+      <form id="pad-meta-form" class="modal-card">
+        <h3 id="pad-meta-title">分组与标签</h3>
+        <p class="modal-desc">整理文件夹归类、标签与置顶顺序，加锁手记仅对解锁后可见。</p>
+        <label class="meta-label" for="pad-meta-folder">所属分组</label>
+        <input
+          id="pad-meta-folder"
+          type="text"
+          placeholder="例如：工作、灵感、项目（留空为未分组）"
+          autocomplete="off"
+        />
+        <div id="pad-meta-folder-hints" class="meta-hints" hidden></div>
+        <label class="meta-label" for="pad-meta-tags">标签（逗号或空格分隔，最多 8 个）</label>
+        <input
+          id="pad-meta-tags"
+          type="text"
+          placeholder="例如：todo, 设计, weekly"
+          autocomplete="off"
+        />
+        <div id="pad-meta-tag-hints" class="meta-hints" hidden></div>
+        <label class="meta-checkbox">
+          <input id="pad-meta-pinned" type="checkbox" />
+          <span>置顶该手记</span>
+        </label>
+        <div id="pad-meta-error" class="modal-error" role="alert" hidden></div>
+        <div class="modal-actions">
+          <button id="pad-meta-cancel" class="modal-btn cancel" type="button">取消</button>
+          <button id="pad-meta-submit" class="modal-btn confirm" type="submit">保存</button>
         </div>
       </form>
     </div>
@@ -563,7 +680,12 @@
           <circle cx="11" cy="11" r="8" />
           <line x1="21" y1="21" x2="16.65" y2="16.65" />
         </svg>
-        <input id="search-input" type="text" placeholder="搜索手记" autocomplete="off" />
+        <input
+          id="search-input"
+          type="text"
+          placeholder="搜索手记（支持 tag:标签 / folder:分组）"
+          autocomplete="off"
+        />
         <button id="search-close" class="search-close" type="button">×</button>
       </div>
       <div id="search-results" class="search-results"></div>
@@ -576,6 +698,6 @@
     <script src="vendor/alloy_finger.js"></script>
     <script src="vendor/marked.min.js"></script>
     <script src="vendor/purify.min.js?v=3.5.1"></script>
-    <script type="module" src="app.js?v=24"></script>
+    <script type="module" src="app.js?v=25"></script>
   </body>
 </html>

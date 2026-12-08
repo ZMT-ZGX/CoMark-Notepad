@@ -41,7 +41,7 @@ function findById(id: number): Pad | undefined {
 }
 
 const META_COLUMNS =
-  'id, password, created_at, owner_user_id, creator_code, text_version, deleted_at, last_revision_at, last_revision_version, title';
+  'id, password, created_at, owner_user_id, creator_code, text_version, deleted_at, last_revision_at, last_revision_version, title, folder, tags, pinned';
 
 function findByIdMeta(id: number): Pad | undefined {
   syncBodyCacheHandle();
@@ -237,26 +237,60 @@ function updatePassword(
  * this is the only writer. Null for a pad that is missing or in the trash.
  */
 function updateTitle(id: number, title: string | null): Pad | null {
+  return updateMeta(id, { title });
+}
+
+function updateMeta(
+  id: number,
+  patch: { title?: string | null; folder?: string | null; tags?: string[]; pinned?: boolean }
+): Pad | null {
+  const sets: string[] = [];
+  const params: Array<string | number | null> = [];
+  if (Object.prototype.hasOwnProperty.call(patch, 'title')) {
+    sets.push('title = ?');
+    params.push(patch.title ?? null);
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'folder')) {
+    sets.push('folder = ?');
+    params.push(patch.folder ?? null);
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'tags')) {
+    const serialized = patch.tags && patch.tags.length > 0 ? JSON.stringify(patch.tags) : null;
+    sets.push('tags = ?');
+    params.push(serialized);
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'pinned')) {
+    sets.push('pinned = ?');
+    params.push(patch.pinned ? 1 : 0);
+  }
+  if (sets.length === 0) return findByIdMeta(id) ?? null;
+
   const db = sqlite.getDb();
-  let renamed = false;
+  let updated = false;
   const run = db.transaction(() => {
     const row = sqlite
-      .prepareCached('UPDATE pads SET title = ? WHERE id = ? AND deleted_at IS NULL RETURNING id')
-      .get(title, id);
+      .prepareCached(
+        `UPDATE pads SET ${sets.join(', ')} WHERE id = ? AND deleted_at IS NULL RETURNING id`
+      )
+      .get(...params, id);
     if (!row) return;
-    // An empty string rather than NULL: that is how the insert trigger and
-    // the boot reconcile write an unnamed pad, and the index rows stay uniform.
-    sqlite
-      .prepareCached("UPDATE pad_search SET title = COALESCE(?, '') WHERE id = ?")
-      .run(title, id);
-    renamed = true;
+    if (Object.prototype.hasOwnProperty.call(patch, 'title')) {
+      sqlite
+        .prepareCached("UPDATE pad_search SET title = COALESCE(?, '') WHERE id = ?")
+        .run(patch.title ?? null, id);
+    }
+    updated = true;
   });
   run();
-  if (!renamed) return null;
-  // Same idea as updatePassword, without the re-read: only the title field of
-  // the cached entry is stale, and the caller already knows the new value.
+  if (!updated) return null;
   const hit = bodyCache.get(id);
-  if (hit) hit.title = title;
+  if (hit) {
+    if (Object.prototype.hasOwnProperty.call(patch, 'title')) hit.title = patch.title ?? null;
+    if (Object.prototype.hasOwnProperty.call(patch, 'folder')) hit.folder = patch.folder ?? null;
+    if (Object.prototype.hasOwnProperty.call(patch, 'tags'))
+      hit.tags = patch.tags ? [...patch.tags] : [];
+    if (Object.prototype.hasOwnProperty.call(patch, 'pinned')) hit.pinned = Boolean(patch.pinned);
+  }
   return findByIdMeta(id) ?? null;
 }
 
@@ -527,6 +561,16 @@ function likeSnippet(content: string, tokens: string[]): string {
   );
 }
 
+function parseTags(raw: unknown): string[] {
+  if (typeof raw !== 'string' || !raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((t): t is string => typeof t === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
 function rowToPad(row: any): Pad {
   return {
     id: row.id,
@@ -540,6 +584,9 @@ function rowToPad(row: any): Pad {
     lastRevisionAt: row.last_revision_at ?? null,
     lastRevisionVersion: row.last_revision_version ?? 0,
     title: row.title ?? null,
+    folder: row.folder ?? null,
+    tags: parseTags(row.tags),
+    pinned: Boolean(row.pinned),
     ...(row.head != null ? { head: row.head } : {}),
   };
 }
@@ -553,6 +600,7 @@ module.exports = {
   create,
   updateText,
   updateTitle,
+  updateMeta,
   updatePassword,
   syncRevisionMetaCache,
   remove,

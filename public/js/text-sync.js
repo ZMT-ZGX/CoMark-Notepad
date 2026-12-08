@@ -12,7 +12,7 @@
  * keeps each pad's reliable-delivery state isolated (P1 #3).
  */
 
-import { state, $, showToast, getPadSync, getPadToken, findPad, MAX_FILE_SIZE } from './core.js';
+import { state, $, showToast, getPadSync, getPadToken, findPad, MAX_FILE_SIZE, saveOfflinePadBody } from './core.js';
 import { updateTextStats, scheduleTextStats, isInlineImageType, uploadPadAttachment } from './files.js';
 import { updatePadText } from './server.js';
 import { loadPadContent, updateCurrentPadTitle } from './pads.js';
@@ -175,6 +175,11 @@ export function setEditorText(ta, nextText) {
   ta.scrollTop = scrollTop;
   ta.scrollLeft = scrollLeft;
   updateCurrentPadTitle(ta.value, state.currentPadId);
+  if (state.currentPadId != null) {
+    window.dispatchEvent(
+      new CustomEvent('comark-pad-body', { detail: { padId: state.currentPadId, text: ta.value } })
+    );
+  }
 }
 
 // --- Reliable delivery primitives (per-pad) ---
@@ -221,15 +226,60 @@ function sendPatchOverWs(patchText, sentText, padId, sync, operationId = null, b
 // server body is now byte-identical to the text this client already sent —
 // echoing that body back would serialize the whole document twice per
 // keystroke (once in the broadcast, once in the ack) for zero information.
-export function ackInflight(seq, padId = state.currentPadId, authoritativeVersion = null) {
+export function ackInflight(
+  seq,
+  padId = state.currentPadId,
+  authoritativeVersion = null,
+  rebasedText = null
+) {
   const sync = getPadSync(padId);
   if (!sync.inflight || sync.inflight.kind !== 'ws' || sync.inflight.seq !== seq) return;
   const inflight = sync.inflight;
   const ackVersion = typeof authoritativeVersion === 'number' ? authoritativeVersion : null;
   const isStaleAck = ackVersion !== null && ackVersion < sync.textVersion;
+  sync.consecutiveNacks = 0;
+  clearTimeout(sync.nackRetryTimer);
+  sync.nackRetryTimer = null;
+
   if (!isStaleAck) {
-    sync.lastSyncedText = inflight.sentText;
-    if (ackVersion !== null) sync.textVersion = Math.max(sync.textVersion, ackVersion);
+    if (typeof rebasedText === 'string') {
+      const currentTarget = sync.pendingTarget
+        ?? (padId === state.currentPadId ? textarea().value : inflight.sentText);
+      const hasNewerLocal = currentTarget !== inflight.sentText;
+      let merged = rebasedText;
+      const dmp = getDmp();
+      if (dmp && hasNewerLocal) {
+        try {
+          const delta = dmp.patch_make(inflight.sentText, currentTarget);
+          const [applied, results] = dmp.patch_apply(delta, rebasedText);
+          if (Array.isArray(results) && results.every(Boolean)) merged = applied;
+          else merged = currentTarget;
+        } catch {
+          merged = currentTarget;
+        }
+      }
+      sync.lastSyncedText = rebasedText;
+      if (ackVersion !== null) sync.textVersion = Math.max(sync.textVersion, ackVersion);
+      saveOfflinePadBody(padId, sync.lastSyncedText, sync.textVersion);
+      if (composing && padId === state.currentPadId && document.activeElement === textarea()) {
+        sync.pendingRemoteOps.push({
+          kind: 'text',
+          text: rebasedText,
+          version: sync.textVersion,
+          force: true,
+        });
+      } else {
+        if (padId === state.currentPadId) {
+          setEditorText(textarea(), merged);
+          updateTextStats();
+        }
+        sync.pendingTarget = hasNewerLocal ? merged : rebasedText;
+      }
+    } else {
+      sync.lastSyncedText = inflight.sentText;
+      if (ackVersion !== null) sync.textVersion = Math.max(sync.textVersion, ackVersion);
+      saveOfflinePadBody(padId, sync.lastSyncedText, sync.textVersion);
+    }
   }
   sync.inflight = null;
   pump(padId);
@@ -241,6 +291,9 @@ export function ackInflight(seq, padId = state.currentPadId, authoritativeVersio
 export function requeueInflight(padId = state.currentPadId) {
   if (padId == null) return;
   const sync = getPadSync(padId);
+  clearTimeout(sync.nackRetryTimer);
+  sync.nackRetryTimer = null;
+  sync.consecutiveNacks = 0;
   const q = state.getPatchQueue(padId);
   const inflight = sync.inflight;
   if (!inflight && sync.pendingTarget == null && q.length === 0) return;
@@ -408,6 +461,7 @@ export function applyTextState(text, version, padId = state.currentPadId) {
   setEditorText(ta, text);
   sync.textVersion = Math.max(sync.textVersion, nextVersion);
   sync.lastSyncedText = text;
+  saveOfflinePadBody(padId, text, sync.textVersion);
   updateTextStats();
 }
 
@@ -554,6 +608,7 @@ function applyRemotePatchNow(patchText, version, padId, operationId) {
   // Shadow becomes the post-remote confirmed state; any surviving local delta
   // will be re-sent on the next send (currentText !== shadow).
   sync.lastSyncedText = newText;
+  saveOfflinePadBody(padId, newText, sync.textVersion);
   if (hadLocal) sync.pendingTarget = mergedText;
   if (operationId) rememberOperation(sync, operationId);
   if (padId === state.currentPadId) updateTextStats();
@@ -599,9 +654,21 @@ export function applyPatchNack(text, version, padId = state.currentPadId, reason
   if (padId === state.currentPadId && nextLocal !== ta.value) {
     setEditorText(ta, nextLocal);
   }
+  clearTimeout(sync.nackRetryTimer);
+  sync.nackRetryTimer = null;
   const ws = state.ws;
   if (padId === state.currentPadId && ws && ws.readyState === WebSocket.OPEN && ws.padId === padId) {
-    void httpFallback(padId, sync);
+    if (sync.consecutiveNacks < 3 && nextLocal !== authoritative) {
+      sync.consecutiveNacks += 1;
+      const jitterMs = 30 + Math.floor(Math.random() * 90);
+      sync.nackRetryTimer = setTimeout(() => {
+        sync.nackRetryTimer = null;
+        pump(padId);
+      }, jitterMs);
+    } else {
+      sync.consecutiveNacks = 0;
+      void httpFallback(padId, sync);
+    }
   } else {
     enqueuePatch(padId, sync, nextLocal, null, false);
   }

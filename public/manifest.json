@@ -1,0 +1,18 @@
+{
+  "name": "协同研读手记 · CoMark",
+  "short_name": "CoMark",
+  "description": "面向局域网与小团队的实时协同 Markdown 手记与文件工作台",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f8f9fa",
+  "theme_color": "#1a73e8",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

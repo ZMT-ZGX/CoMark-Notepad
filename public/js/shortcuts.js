@@ -15,6 +15,8 @@ import { exportMarkdown } from './export.js';
 import { openPadPreview } from './preview.js';
 import { toggleSearch } from './search.js';
 import { isReadOnly } from './write-access.js';
+import { toggleOrganizer, isOrganizerOpen, closeOrganizer } from './organizer.js';
+import { toggleSplitPreview, hideWikiAutocomplete } from './editor-ux.js';
 
 /**
  * Toggle the file-search input.
@@ -122,6 +124,32 @@ export function initShortcuts(hotkeysFn) {
     openPadPreview();
   });
 
+  // Ctrl/Cmd + Shift + O  →  Toggle organizer drawer
+  hotkeysFn('ctrl+shift+o, command+shift+o', (e) => {
+    e.preventDefault();
+    if (hasOpenModal()) return;
+    toggleOrganizer();
+  });
+
+  // Ctrl/Cmd + Shift + V  →  Toggle desktop split preview
+  hotkeysFn('ctrl+shift+v, command+shift+v', (e) => {
+    e.preventDefault();
+    if (hasOpenModal()) return;
+    toggleSplitPreview();
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    const ac = $('#wiki-autocomplete');
+    if (ac && !ac.hidden) {
+      hideWikiAutocomplete();
+      return;
+    }
+    if (isOrganizerOpen() && !hasOpenModal()) {
+      closeOrganizer();
+    }
+  });
+
   // Pad switching: Ctrl/Cmd + 1-9
   for (let i = 1; i <= 9; i++) {
     hotkeysFn(`ctrl+${i}, command+${i}`, (e) => {
@@ -163,6 +191,11 @@ function showShortcutsHelp() {
     [`${mod}+F`, '搜索文件'],
     [`${mod}+Shift+F`, '全文搜索'],
     [`${mod}+Shift+P`, '预览正文'],
+    [`${mod}+Shift+O`, '目录与标签'],
+    [`${mod}+Shift+V`, '分栏实时预览'],
+    [`${mod}+B`, '粗体'],
+    [`${mod}+/`, '切换任务勾选'],
+    ['Alt+↑/↓', '上下移动行'],
     [`${mod}+1-9`, '切换手记'],
     [`${mod}+,`, '切换主题'],
     [`${mod}+K`, '查看快捷键'],

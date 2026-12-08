@@ -23,6 +23,7 @@ export interface WsPresenceMessage {
   type: 'presence';
   name?: string;
   active?: boolean;
+  line?: number;
 }
 
 export interface WsPatchMessage {
@@ -68,6 +69,15 @@ const VALIDATORS: Record<string, ValidatorFn> = Object.assign(
       }
       if (obj.active !== undefined && typeof obj.active !== 'boolean') {
         return 'Invalid presence: active must be a boolean';
+      }
+      if (
+        obj.line !== undefined &&
+        (typeof obj.line !== 'number' ||
+          !Number.isInteger(obj.line) ||
+          obj.line < 1 ||
+          obj.line > 100000)
+      ) {
+        return 'Invalid presence: line must be an integer (1..100000)';
       }
       return null;
     },

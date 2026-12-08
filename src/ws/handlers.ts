@@ -59,6 +59,7 @@ function handlePresence(ws: CoMarkWebSocket, msg: WsPresenceMessage): void {
       wsId: ws.clientId,
       name: msg.name,
       active: msg.active,
+      ...(msg.line !== undefined ? { line: msg.line } : {}),
     },
     ws.clientId
   );
@@ -156,6 +157,7 @@ function handlePatch(ws: CoMarkWebSocket, msg: WsPatchMessage, deps: PatchDeps):
           type: 'patch-ack',
           textVersion: result.pad.textVersion,
           seq: msg.seq,
+          ...(result.rebased ? { rebased: true, text: result.pad.text } : {}),
         })
       );
     } else {

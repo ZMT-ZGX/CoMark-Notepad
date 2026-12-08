@@ -20,7 +20,7 @@ const PRUNE_AFTER_MS = 35000; // peer silent this long → dropped
 const PRUNE_INTERVAL_MS = 10000;
 const MAX_CHIPS = 8; // header space is finite; overflow collapses into +N
 
-// wsId → { name, color, active, lastSeen }
+// wsId → { name, color, active, line, lastSeen }
 const peers = new Map();
 
 let myName = null;
@@ -28,8 +28,34 @@ let nameFetched = false;
 let namePromise = null;
 let lastSentAt = 0;
 let lastSentActive = null;
+let lastSentLine = null;
 let lastLocalActivity = 0;
 let timersStarted = false;
+
+function getCurrentLine() {
+  const ta = $('#text-input');
+  if (!ta) return null;
+  const pos = typeof ta.selectionStart === 'number' ? ta.selectionStart : 0;
+  const slice = ta.value.slice(0, pos);
+  let line = 1;
+  for (let i = 0; i < slice.length; i++) if (slice.charCodeAt(i) === 10) line++;
+  return line;
+}
+
+function jumpToLine(targetLine) {
+  const ta = $('#text-input');
+  if (!ta || !targetLine || targetLine < 1) return;
+  const lines = ta.value.split('\n');
+  const idx = Math.min(targetLine - 1, lines.length - 1);
+  let offset = 0;
+  for (let i = 0; i < idx; i++) offset += lines[i].length + 1;
+  ta.focus();
+  try {
+    ta.setSelectionRange(offset, offset);
+  } catch {}
+  const lh = parseFloat(window.getComputedStyle(ta).lineHeight) || 24;
+  ta.scrollTop = Math.max(0, idx * lh - ta.clientHeight * 0.3);
+}
 
 function colorFor(wsId) {
   const id = String(wsId ?? '');
@@ -64,17 +90,20 @@ function sendPresence(force = false) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   const now = Date.now();
   const active = now - lastLocalActivity < IDLE_AFTER_MS;
+  const line = getCurrentLine();
   if (!force) {
     if (now - lastSentAt < SEND_THROTTLE_MS) return;
-    if (active === lastSentActive) return;
+    if (active === lastSentActive && line === lastSentLine) return;
   }
   lastSentAt = now;
   lastSentActive = active;
+  lastSentLine = line;
   void ensureName().then(() => {
     if (state.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
     try {
       const payload = { type: 'presence', active };
       if (myName) payload.name = myName;
+      if (typeof line === 'number' && line >= 1) payload.line = line;
       ws.send(JSON.stringify(payload));
     } catch {}
   });
@@ -91,9 +120,11 @@ function render() {
   const overflow = peers.size - shown.length;
   list.textContent = '';
   for (const peer of shown) {
-    const chip = document.createElement('span');
-    chip.className = `presence-chip${peer.active ? ' active' : ''}`;
-    chip.title = peer.active ? `${peer.name}（正在编辑）` : peer.name;
+    const chip = document.createElement(peer.line ? 'button' : 'span');
+    if (peer.line) chip.type = 'button';
+    chip.className = `presence-chip${peer.active ? ' active' : ''}${peer.line ? ' is-jumpable' : ''}`;
+    const lineSuffix = peer.line ? ` · 第 ${peer.line} 行` : '';
+    chip.title = `${peer.name}${peer.active ? '（正在编辑' : '（在线'}${lineSuffix}）${peer.line ? '，点击跳转' : ''}`;
     const dot = document.createElement('span');
     dot.className = 'presence-dot';
     dot.style.background = peer.color;
@@ -102,6 +133,13 @@ function render() {
     label.className = 'presence-name';
     label.textContent = peer.name;
     chip.appendChild(label);
+    if (peer.line) {
+      const lineBadge = document.createElement('span');
+      lineBadge.className = 'presence-line';
+      lineBadge.textContent = `L${peer.line}`;
+      chip.appendChild(lineBadge);
+      chip.addEventListener('click', () => jumpToLine(peer.line));
+    }
     list.appendChild(chip);
   }
   if (overflow > 0) {
@@ -118,6 +156,10 @@ function noteLocalActivity() {
   sendPresence();
 }
 
+function noteCursorActivity() {
+  sendPresence();
+}
+
 export function handlePresenceMessage(msg) {
   if (msg.wsId == null) return;
   if (msg.gone) {
@@ -127,14 +169,13 @@ export function handlePresenceMessage(msg) {
       name: (typeof msg.name === 'string' && msg.name) || `用户${String(msg.wsId).slice(-4)}`,
       color: colorFor(msg.wsId),
       active: !!msg.active,
+      line: typeof msg.line === 'number' && msg.line >= 1 ? msg.line : null,
       lastSeen: Date.now(),
     });
   }
   render();
 }
 
-// The server broadcasts this when any peer joins; everyone (including the
-// newcomer) answers once so every peer converges on a full room view.
 export function handlePresenceRequest() {
   sendPresence(true);
 }
@@ -142,6 +183,7 @@ export function handlePresenceRequest() {
 export function resetPresence() {
   peers.clear();
   lastSentActive = null;
+  lastSentLine = null;
   render();
 }
 
@@ -153,7 +195,11 @@ export function refreshPresenceName() {
 
 export function initPresence() {
   const ta = $('#text-input');
-  if (ta) ta.addEventListener('input', noteLocalActivity);
+  if (ta) {
+    ta.addEventListener('input', noteLocalActivity);
+    ta.addEventListener('keyup', noteCursorActivity);
+    ta.addEventListener('mouseup', noteCursorActivity);
+  }
   if (!timersStarted) {
     timersStarted = true;
     // Idle transition + 20s heartbeat to avoid false stale pruning while idle.

@@ -16,7 +16,10 @@ CREATE TABLE IF NOT EXISTS pads (
   created_at INTEGER NOT NULL,
   owner_user_id TEXT,
   creator_code TEXT,
-  title TEXT
+  title TEXT,
+  folder TEXT,
+  tags TEXT,
+  pinned INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS files (
@@ -240,6 +243,10 @@ function open(): any {
   // Explicit title (batch-2026-12-titles-images-drill.md §2). NULL = unnamed,
   // in which case the title is derived from the body's first line.
   ensureColumn('pads', 'title', 'TEXT');
+  // 组织字段：所属文件夹、JSON 标签数组、是否置顶
+  ensureColumn('pads', 'folder', 'TEXT');
+  ensureColumn('pads', 'tags', 'TEXT');
+  ensureColumn('pads', 'pinned', 'INTEGER NOT NULL DEFAULT 0');
 
   // Import the legacy JSON store BEFORE the derived indexes are rebuilt. Both
   // rebuilds below are boot-time only; running them on the empty pre-migration

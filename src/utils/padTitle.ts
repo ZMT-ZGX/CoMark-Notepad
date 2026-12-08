@@ -77,4 +77,60 @@ function titleLength(title: string): number {
   return Array.from(title).length;
 }
 
-module.exports = { TITLE_MAX, derivePadTitle, normalizePadTitle, titleLength };
+const FOLDER_MAX = 40;
+const TAG_MAX = 20;
+const TAGS_MAX_COUNT = 8;
+
+function cleanSingleLineText(raw: string, maxInputLen: number, label: string): string {
+  if (raw.length > maxInputLen) {
+    throw BadRequestError(`${label} too long`);
+  }
+  return raw
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** 规范化文件夹名：空串转为 null，超长抛出 400。 */
+function normalizeFolder(raw: string | null): string | null {
+  if (raw == null) return null;
+  const clean = cleanSingleLineText(raw, 256, 'Folder');
+  if (!clean) return null;
+  if (titleLength(clean) > FOLDER_MAX) {
+    throw BadRequestError(`Folder is too long (max ${FOLDER_MAX} characters)`);
+  }
+  return clean;
+}
+
+/** 规范化标签列表：去掉前导 #、按大小写去重，限制个数与单标签长度。 */
+function normalizeTags(raw: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of raw) {
+    const clean = cleanSingleLineText(entry, 128, 'Tag').replace(/^#+/, '').trim();
+    if (!clean) continue;
+    if (titleLength(clean) > TAG_MAX) {
+      throw BadRequestError(`Tag is too long (max ${TAG_MAX} characters)`);
+    }
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length > TAGS_MAX_COUNT) {
+      throw BadRequestError(`Too many tags (max ${TAGS_MAX_COUNT})`);
+    }
+  }
+  return out;
+}
+
+module.exports = {
+  TITLE_MAX,
+  FOLDER_MAX,
+  TAG_MAX,
+  TAGS_MAX_COUNT,
+  derivePadTitle,
+  normalizePadTitle,
+  normalizeFolder,
+  normalizeTags,
+  titleLength,
+};

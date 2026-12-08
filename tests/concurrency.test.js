@@ -175,4 +175,133 @@ test.describe('mandatory baseVersion and operationId dedup (WS_ALLOW_NO_ORIGIN=t
     const after = await getPad(server.baseUrl, padId);
     assert.equal(after.text, 'Hello World');
   });
+
+  test('disjoint-span concurrent patches rebase cleanly and return merged text', async () => {
+    const baseText = 'Alpha section line\n\nMiddle separator buffer\n\nOmega section line';
+    const padId = await createPad(server.baseUrl);
+    await putText(server.baseUrl, padId, { text: baseText, baseVersion: 0 });
+    const initial = await getPad(server.baseUrl, padId);
+
+    const clientA = await createClient(server.wsUrl, padId);
+    const clientB = await createClient(server.wsUrl, padId);
+    await waitForMessage(clientA, (m) => m.type === 'hello');
+    await waitForMessage(clientB, (m) => m.type === 'hello');
+    clientA.drain();
+    clientB.drain();
+
+    const textA = 'Alpha-REBASED section line\n\nMiddle separator buffer\n\nOmega section line';
+    const textB = 'Alpha section line\n\nMiddle separator buffer\n\nOmega-REBASED section line';
+
+    clientA.socket.send(
+      JSON.stringify({
+        type: 'patch',
+        padId,
+        data: makePatch(baseText, textA),
+        baseVersion: initial.textVersion,
+        seq: 1,
+        operationId: 'ot-a-1',
+      })
+    );
+    const ackA = await waitForMessage(clientA, (m) => m.type === 'patch-ack');
+    assert.equal(ackA.textVersion, initial.textVersion + 1);
+
+    // Client B still sends based on initial.textVersion (stale, but disjoint span)
+    clientB.socket.send(
+      JSON.stringify({
+        type: 'patch',
+        padId,
+        data: makePatch(baseText, textB),
+        baseVersion: initial.textVersion,
+        seq: 1,
+        operationId: 'ot-b-1',
+      })
+    );
+    const ackB = await waitForMessage(clientB, (m) => m.type === 'patch-ack' || m.type === 'patch-nack');
+    assert.equal(ackB.type, 'patch-ack');
+    assert.equal(ackB.rebased, true);
+    assert.equal(ackB.textVersion, initial.textVersion + 2);
+    assert.ok(ackB.text.includes('Alpha-REBASED'));
+    assert.ok(ackB.text.includes('Omega-REBASED'));
+
+    const finalPad = await getPad(server.baseUrl, padId);
+    assert.equal(finalPad.text, ackB.text);
+    assert.equal(finalPad.textVersion, initial.textVersion + 2);
+    await closeClient(clientA);
+    await closeClient(clientB);
+  });
+
+  test('overlapping stale patches still NACK rather than corrupting text', async () => {
+    const baseText = 'Header: original value\nFooter';
+    const padId = await createPad(server.baseUrl);
+    await putText(server.baseUrl, padId, { text: baseText, baseVersion: 0 });
+    const initial = await getPad(server.baseUrl, padId);
+
+    const clientA = await createClient(server.wsUrl, padId);
+    const clientB = await createClient(server.wsUrl, padId);
+    await waitForMessage(clientA, (m) => m.type === 'hello');
+    await waitForMessage(clientB, (m) => m.type === 'hello');
+
+    clientA.socket.send(
+      JSON.stringify({
+        type: 'patch',
+        padId,
+        data: makePatch(baseText, 'Header: serverWins value\nFooter'),
+        baseVersion: initial.textVersion,
+      })
+    );
+    await waitForMessage(clientA, (m) => m.type === 'patch-ack');
+
+    clientB.drain();
+    clientB.socket.send(
+      JSON.stringify({
+        type: 'patch',
+        padId,
+        data: makePatch(baseText, 'Header: clientConflict value\nFooter'),
+        baseVersion: initial.textVersion,
+      })
+    );
+    const nackB = await waitForMessage(clientB, (m) => m.type === 'patch-ack' || m.type === 'patch-nack');
+    assert.equal(nackB.type, 'patch-nack');
+    assert.equal(nackB.reason, 'version_conflict');
+
+    const finalPad = await getPad(server.baseUrl, padId);
+    assert.equal(finalPad.text, 'Header: serverWins value\nFooter');
+    await closeClient(clientA);
+    await closeClient(clientB);
+  });
+
+  test('presence relays 1-based cursor line and closes invalid line frames with 4400', async () => {
+    const stateRes = await fetch(`${server.baseUrl}/api/state`);
+    const stateBody = await stateRes.json();
+    const existingPublic = (stateBody.pads || []).find((p) => !p.hasPassword && !p.ownerUserId);
+    const padId = existingPublic ? existingPublic.id : await createPad(server.baseUrl);
+    const clientA = await createClient(server.wsUrl, padId);
+    const clientB = await createClient(server.wsUrl, padId);
+    await waitForMessage(clientA, (m) => m.type === 'hello');
+    await waitForMessage(clientB, (m) => m.type === 'hello');
+    clientB.drain();
+
+    clientA.socket.send(
+      JSON.stringify({ type: 'presence', name: 'Alice', active: true, line: 12 })
+    );
+    const pres = await waitForMessage(
+      clientB,
+      (m) => m.type === 'presence' && m.line === 12
+    );
+    assert.equal(pres.name, 'Alice');
+    assert.equal(pres.active, true);
+    assert.equal(pres.line, 12);
+
+    const badClient = await createClient(server.wsUrl, padId);
+    await waitForMessage(badClient, (m) => m.type === 'hello');
+    const closePromise = new Promise((resolve) => {
+      badClient.socket.once('close', (code) => resolve(code));
+    });
+    badClient.socket.send(JSON.stringify({ type: 'presence', line: 0 }));
+    const closeCode = await closePromise;
+    assert.equal(closeCode, 4400);
+
+    await closeClient(clientA);
+    await closeClient(clientB);
+  });
 });

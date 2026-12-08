@@ -1,5 +1,17 @@
-import { state, $, showToast, getPadToken, setPadToken, findPad, getFilesForPad, dropPadState } from './core.js';
-import { fetchState, fetchPadContent, createPadApi, deletePadApi, renamePadApi } from './server.js';
+import {
+  state,
+  $,
+  showToast,
+  getPadToken,
+  setPadToken,
+  findPad,
+  getFilesForPad,
+  dropPadState,
+  saveOfflinePads,
+  loadOfflinePads,
+  loadOfflinePadBody,
+} from './core.js';
+import { fetchState, fetchPadContent, createPadApi, deletePadApi, renamePadApi, updatePadMetaApi } from './server.js';
 import { renderFilesList, updateTextStats, resetFileSearch } from './files.js';
 import { connectWS } from './ws.js';
 import { showUnlockModal, showConfirmModal } from './modals.js';
@@ -33,7 +45,15 @@ function syncDocumentTitle(title) {
 
 function writeTabLabel(btn, pad, title) {
   btn.textContent = title || pad.id;
-  btn.title = `${title || `手记 ${pad.id}`}${pad.hasPassword ? '（已上锁）' : ''}`;
+  btn.classList.toggle('pinned', Boolean(pad.pinned));
+  btn.dataset.folder = pad.folder || '';
+  const meta = [
+    pad.pinned ? '已置顶' : '',
+    pad.folder ? `分组：${pad.folder}` : '',
+    Array.isArray(pad.tags) && pad.tags.length > 0 ? `标签：${pad.tags.join(', ')}` : '',
+    pad.hasPassword ? '已上锁' : '',
+  ].filter(Boolean);
+  btn.title = `${title || `手记 ${pad.id}`}${meta.length ? `（${meta.join(' · ')}）` : ''}`;
 }
 
 export function updateCurrentPadTitle(text, padId = state.currentPadId) {
@@ -75,6 +95,110 @@ function showRenameModal(padId) {
   openModal(modal);
   input.focus();
   input.select();
+}
+
+export async function togglePinPad(padId) {
+  const pad = findPad(padId);
+  if (!pad) return;
+  if (isReadOnly()) return showToast('只读模式下无法修改置顶', 'error');
+  try {
+    const res = await updatePadMetaApi(padId, { pinned: !pad.pinned }, '更新置顶状态失败');
+    pad.pinned = Boolean(res.pinned);
+    renderPadTabs();
+    showToast(pad.pinned ? '已置顶手记' : '已取消置顶', 'success');
+    await refreshPads();
+  } catch (err) {
+    showToast(err.message || '更新置顶状态失败', 'error');
+  }
+}
+
+function parseTagsInput(raw) {
+  const seen = new Set();
+  const out = [];
+  for (const part of String(raw || '').split(/[,，\s]+/)) {
+    const clean = part.replace(/^#+/, '').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
+export function showPadMetaModal(padId) {
+  const pad = findPad(padId);
+  if (!pad) return;
+  if (isReadOnly()) return showToast('只读模式下无法修改分组与标签', 'error');
+  if (pad.hasPassword && !getPadToken(padId)) return showToast('请先解锁这份手记');
+  const modal = $('#pad-meta-modal');
+  const folderInput = $('#pad-meta-folder');
+  const tagsInput = $('#pad-meta-tags');
+  const pinnedInput = $('#pad-meta-pinned');
+  const folderHints = $('#pad-meta-folder-hints');
+  const tagHints = $('#pad-meta-tag-hints');
+  const error = $('#pad-meta-error');
+  const submit = $('#pad-meta-submit');
+
+  folderInput.value = pad.folder || '';
+  tagsInput.value = Array.isArray(pad.tags) ? pad.tags.join(', ') : '';
+  pinnedInput.checked = Boolean(pad.pinned);
+  error.hidden = true;
+
+  const unlockedPads = state.pads.filter((p) => !p.hasPassword || getPadToken(p.id));
+  const folders = [...new Set(unlockedPads.map((p) => p.folder).filter(Boolean))].sort();
+  const allTags = [...new Set(unlockedPads.flatMap((p) => p.tags || []).filter(Boolean))].sort();
+
+  folderHints.replaceChildren();
+  folderHints.hidden = folders.length === 0;
+  for (const f of folders) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'meta-hint-chip';
+    chip.textContent = f;
+    chip.addEventListener('click', () => { folderInput.value = f; });
+    folderHints.appendChild(chip);
+  }
+
+  tagHints.replaceChildren();
+  tagHints.hidden = allTags.length === 0;
+  for (const tag of allTags) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'meta-hint-chip';
+    chip.textContent = `#${tag}`;
+    chip.addEventListener('click', () => {
+      const current = parseTagsInput(tagsInput.value);
+      const exists = current.some((t) => t.toLowerCase() === tag.toLowerCase());
+      const next = exists
+        ? current.filter((t) => t.toLowerCase() !== tag.toLowerCase())
+        : [...current, tag];
+      tagsInput.value = next.join(', ');
+    });
+    tagHints.appendChild(chip);
+  }
+
+  $('#pad-meta-cancel').onclick = () => closeModal(modal);
+  $('#pad-meta-form').onsubmit = (event) => {
+    event.preventDefault();
+    withPending(submit, async () => {
+      error.hidden = true;
+      try {
+        await updatePadMetaApi(padId, {
+          folder: folderInput.value.trim() || null,
+          tags: parseTagsInput(tagsInput.value),
+          pinned: pinnedInput.checked,
+        });
+        closeModal(modal);
+        await refreshPads();
+      } catch (err) {
+        error.textContent = err.message;
+        error.hidden = false;
+      }
+    });
+  };
+  openModal(modal);
+  folderInput.focus();
 }
 
 // --- Pad Tabs ---
@@ -126,12 +250,16 @@ export function renderPadTabs() {
     container.appendChild(btn);
   }
 
-  for (const pad of state.pads) {
+  const sortedPads = [...state.pads].sort(
+    (a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || a.id - b.id
+  );
+  for (const pad of sortedPads) {
     addPadBtn(pad);
   }
 
   const active = findPad(state.currentPadId);
   syncDocumentTitle(active?.title);
+  window.dispatchEvent(new CustomEvent('comark-pads-updated'));
 
   // Add [+] button
   const addBtn = document.createElement('button');
@@ -214,6 +342,9 @@ export async function createPad() {
       ownerUserId: data.ownerUserId || null,
       title: null,
       explicitTitle: null,
+      folder: null,
+      tags: [],
+      pinned: false,
     };
     state.pads.push(newPad);
     renderPadTabs();
@@ -230,10 +361,22 @@ export async function refreshPads() {
     if (!Array.isArray(data.pads)) throw new Error('Invalid pads data');
     state.pads = data.pads;
     state.allFiles = Array.isArray(data.files) ? data.files : [];
+    saveOfflinePads(data.pads);
     renderFilesList(getFilesForPad(state.currentPadId));
     renderPadTabs();
     updateLockButton();
   } catch (e) {
+    if (navigator.onLine === false || e instanceof TypeError) {
+      const cachedPads = loadOfflinePads();
+      if (cachedPads) {
+        state.pads = cachedPads;
+        state.allFiles = [];
+        renderFilesList([]);
+        renderPadTabs();
+        updateLockButton();
+        return;
+      }
+    }
     console.warn('Failed to refresh pads:', e);
     showPadsRetry();
   }
@@ -308,10 +451,22 @@ export async function loadPadContent() {
     const data = await res.json();
     if (padId !== state.currentPadId) return;
     const nextVersion = Number.isInteger(data.textVersion) ? data.textVersion : 0;
+    const text = data.text || '';
     // Import text-sync lazily to avoid circular dep at init time
     const { applyLoadedText } = await import('./text-sync.js');
-    applyLoadedText(data.text || '', nextVersion, padId);
+    applyLoadedText(text, nextVersion, padId);
+    window.dispatchEvent(new CustomEvent('comark-pad-body', { detail: { padId, text } }));
   } catch (e) {
+    if (navigator.onLine === false || e instanceof TypeError) {
+      const snap = loadOfflinePadBody(padId);
+      if (snap && padId === state.currentPadId) {
+        const { applyLoadedText } = await import('./text-sync.js');
+        applyLoadedText(snap.text, snap.version, padId);
+        window.dispatchEvent(new CustomEvent('comark-pad-body', { detail: { padId, text: snap.text } }));
+        showToast('已加载离线快照，联网后将自动同步');
+        return;
+      }
+    }
     console.warn('Failed to load pad content:', e);
     showToast('内容加载失败，请重试', 'error');
   }
@@ -363,8 +518,11 @@ function showPadContextMenu(padId, x, y) {
   closePadContextMenu();
   contextMenuEl = document.createElement('div');
   contextMenuEl.className = 'pad-context-menu';
+  const targetPad = findPad(padId);
   const menuItems = [
     { action: 'rename', label: '重命名', danger: false },
+    { action: 'pin', label: targetPad?.pinned ? '取消置顶' : '置顶手记', danger: false },
+    { action: 'meta', label: '分组与标签', danger: false },
     { action: 'history', label: '历史版本', danger: false },
     { action: 'trash', label: '移到回收站', danger: true },
   ];
@@ -390,6 +548,8 @@ function showPadContextMenu(padId, x, y) {
     const action = item.dataset.action;
     closePadContextMenu();
     if (action === 'rename') showRenameModal(padId);
+    else if (action === 'pin') void togglePinPad(padId);
+    else if (action === 'meta') showPadMetaModal(padId);
     else if (action === 'history') showRevisionModal(padId);
     else if (action === 'trash') showTrashPadConfirm(padId);
   });

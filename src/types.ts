@@ -33,6 +33,9 @@ export interface Pad {
   // (utils/padTitle). It is CONTENT for visibility purposes: a locked pad's
   // title is not revealed without a valid unlock token.
   title: string | null;
+  folder: string | null;
+  tags: string[];
+  pinned: boolean;
   // Start of the body. Present only on rows from the with-head queries, which
   // exist so a title can be derived without loading a whole body. `text` stays
   // empty on those rows.
@@ -208,6 +211,7 @@ export interface WsPresence {
   wsId: string;
   name?: string;
   active?: boolean;
+  line?: number;
   gone?: boolean;
 }
 
@@ -244,6 +248,10 @@ export type WsMessage =
 export type PadMeta = Pick<Pad, 'id' | 'createdAt'> & {
   hasPassword: boolean;
   ownerUserId: string | null;
+  title?: string | null;
+  folder?: string | null;
+  tags?: string[];
+  pinned?: boolean;
 };
 
 // ── Express extensions ──────────────────────────────────────────────
@@ -308,6 +316,10 @@ export interface DataStore {
   updatePadText(id: number, text: string): Pad | null;
   // Set the explicit title; null clears it. Keeps the search index in step.
   updatePadTitle(id: number, title: string | null): Pad | null;
+  updatePadMeta(
+    id: number,
+    patch: { title?: string | null; folder?: string | null; tags?: string[]; pinned?: boolean }
+  ): Pad | null;
   updatePadPassword(id: number, hash: string | null, expectedHash?: string | null): Pad | null;
   removePad(id: number): void;
   purgeTrashedPad(id: number): { purged: boolean; files: Array<{ id: string; filename: string }> };

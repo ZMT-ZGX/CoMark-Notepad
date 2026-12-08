@@ -28,3 +28,9 @@ const RevisionRestoreSchema = s.object({
 export { UpdateTextSchema, SetPasswordSchema, UnlockSchema, RevisionRestoreSchema };
 
 export const RenamePadSchema = s.object({ title: s.string().max(512).nullable() });
+export const UpdatePadMetaSchema = s.object({
+  title: s.string().max(512).nullable().optional(),
+  folder: s.string().max(256).nullable().optional(),
+  tags: s.stringArray().maxItems(20).itemMax(128).optional(),
+  pinned: s.boolean().optional(),
+});

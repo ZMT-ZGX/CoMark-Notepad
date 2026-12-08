@@ -34,6 +34,8 @@ function createApp(
           // 'self' already covers same-origin ws/wss (the only sockets the
           // client opens); a bare ws:/wss: would admit sockets to ANY host.
           connectSrc: ["'self'"],
+          manifestSrc: ["'self'"],
+          workerSrc: ["'self'"],
           baseUri: ["'self'"],
           fontSrc: ["'self'", 'https:', 'data:'],
           formAction: ["'self'"],
@@ -91,7 +93,7 @@ function createApp(
   // Prevent iOS Safari from caching HTML (ensures fresh CSS/JS refs). Must
   // run before static: serve-static only sets Cache-Control when none exists.
   app.use((req: any, res: any, next: any) => {
-    if (req.path === '/' || req.path.endsWith('.html')) {
+    if (req.path === '/' || req.path.endsWith('.html') || req.path === '/sw.js') {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     }
     next();

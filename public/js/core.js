@@ -42,6 +42,8 @@ export function getPadSync(padId) {
       requestToken: 0,
       pendingRemoteOps: [],
       seenOperations: new Set(),
+      consecutiveNacks: 0,
+      nackRetryTimer: null,
     };
   }
   const at = padSyncOrder.indexOf(padId);
@@ -55,11 +57,14 @@ export function getPadSync(padId) {
 // persisted offline queue. Without this, deleting a pad leaked its shadow and
 // localStorage entry forever.
 export function dropPadState(padId) {
+  const sync = state.padSync[padId];
+  if (sync?.nackRetryTimer) clearTimeout(sync.nackRetryTimer);
   delete state.padSync[padId];
   delete state.volatilePatchQueue[padId];
   const at = padSyncOrder.indexOf(padId);
   if (at !== -1) padSyncOrder.splice(at, 1);
   try { localStorage.removeItem(state.patchQueueKey(padId)); } catch {}
+  removeOfflinePadBody(padId);
 }
 
 export const state = {
@@ -311,4 +316,112 @@ export function fileIcon(name) {
 
 export function safeJsonParse(text) {
   try { return text ? JSON.parse(text) : null; } catch { return null; }
+}
+
+const OFFLINE_PADS_KEY = 'comark-offline-pads';
+const OFFLINE_LRU_KEY = 'comark-offline-lru';
+const OFFLINE_BODY_PREFIX = 'comark-offline-body:';
+const OFFLINE_BODY_LIMIT = 20;
+
+export function removeOfflinePadBody(padId) {
+  try {
+    localStorage.removeItem(`${OFFLINE_BODY_PREFIX}${padId}`);
+    const lru = safeJsonParse(localStorage.getItem(OFFLINE_LRU_KEY));
+    if (Array.isArray(lru)) {
+      localStorage.setItem(
+        OFFLINE_LRU_KEY,
+        JSON.stringify(lru.filter((id) => Number(id) !== Number(padId)))
+      );
+    }
+  } catch {}
+}
+
+export function saveOfflinePads(pads) {
+  if (!Array.isArray(pads)) return;
+  try {
+    const activeIds = new Set(pads.map((p) => Number(p.id)));
+    const sanitized = pads.map((p) => {
+      if (p.hasPassword) {
+        removeOfflinePadBody(p.id);
+        return {
+          id: p.id,
+          hasPassword: true,
+          createdAt: p.createdAt,
+          ownerUserId: p.ownerUserId || null,
+          title: null,
+          explicitTitle: null,
+          folder: null,
+          tags: [],
+          pinned: false,
+        };
+      }
+      return {
+        id: p.id,
+        hasPassword: false,
+        createdAt: p.createdAt,
+        ownerUserId: p.ownerUserId || null,
+        title: p.title ?? null,
+        explicitTitle: p.explicitTitle ?? null,
+        folder: p.folder ?? null,
+        tags: Array.isArray(p.tags) ? p.tags : [],
+        pinned: Boolean(p.pinned),
+      };
+    });
+    localStorage.setItem(OFFLINE_PADS_KEY, JSON.stringify(sanitized));
+    const lru = safeJsonParse(localStorage.getItem(OFFLINE_LRU_KEY));
+    if (Array.isArray(lru)) {
+      const kept = [];
+      for (const staleId of lru) {
+        if (!activeIds.has(Number(staleId))) {
+          localStorage.removeItem(`${OFFLINE_BODY_PREFIX}${staleId}`);
+        } else {
+          kept.push(staleId);
+        }
+      }
+      localStorage.setItem(OFFLINE_LRU_KEY, JSON.stringify(kept));
+    }
+  } catch {}
+}
+
+export function loadOfflinePads() {
+  try {
+    const parsed = safeJsonParse(localStorage.getItem(OFFLINE_PADS_KEY));
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveOfflinePadBody(padId, text, version) {
+  if (padId == null || typeof text !== 'string') return;
+  if (state.isPadLocked(padId)) {
+    removeOfflinePadBody(padId);
+    return;
+  }
+  try {
+    let lru = safeJsonParse(localStorage.getItem(OFFLINE_LRU_KEY));
+    if (!Array.isArray(lru)) lru = [];
+    lru = lru.filter((id) => Number(id) !== Number(padId));
+    lru.push(Number(padId));
+    while (lru.length > OFFLINE_BODY_LIMIT) {
+      const oldest = lru.shift();
+      if (oldest != null) localStorage.removeItem(`${OFFLINE_BODY_PREFIX}${oldest}`);
+    }
+    localStorage.setItem(OFFLINE_LRU_KEY, JSON.stringify(lru));
+    localStorage.setItem(
+      `${OFFLINE_BODY_PREFIX}${padId}`,
+      JSON.stringify({ text, version: Number(version) || 0, savedAt: Date.now() })
+    );
+  } catch {}
+}
+
+export function loadOfflinePadBody(padId) {
+  if (padId == null || state.isPadLocked(padId)) return null;
+  try {
+    const parsed = safeJsonParse(localStorage.getItem(`${OFFLINE_BODY_PREFIX}${padId}`));
+    if (!parsed || typeof parsed.text !== 'string') return null;
+    return { text: parsed.text, version: Number(parsed.version) || 0 };
+  } catch {
+    return null;
+  }
 }

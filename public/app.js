@@ -24,6 +24,8 @@ import { initPresence } from './js/presence.js';
 import { initPreview } from './js/preview.js';
 import { initHistory } from './js/history.js';
 import { initRouter, applyRoute } from './js/router.js';
+import { initOrganizer } from './js/organizer.js';
+import { initEditorUx } from './js/editor-ux.js';
 
 // --- Mobile & visual viewport detection ---
 function updateMobileClass() {
@@ -98,6 +100,8 @@ async function init() {
   initPresence();
   initPreview();
   initHistory();
+  initOrganizer();
+  initEditorUx();
   initRouter();
   const reconnectBtn = $('#reconnect-now');
   if (reconnectBtn) reconnectBtn.addEventListener('click', reconnectNow);
@@ -117,6 +121,12 @@ async function init() {
   if (!routed && state.currentPadId != null && state.pads.some((p) => p.id === state.currentPadId)) {
     await loadPadContent();
     connectWS();
+  }
+  if (
+    'serviceWorker' in navigator &&
+    (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')
+  ) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
   }
 }
 

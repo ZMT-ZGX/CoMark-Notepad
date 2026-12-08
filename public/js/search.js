@@ -5,7 +5,7 @@
  * SQLite FTS5 underneath. Results clickable to switch pads.
  */
 
-import { $, padAuthHeaders } from './core.js';
+import { $, padAuthHeaders, findPad } from './core.js';
 import { switchPad } from './pads.js';
 
 const SEARCH_DEBOUNCE_MS = 300;
@@ -138,10 +138,20 @@ function buildSearchResult(result, q) {
   btn.dataset.padId = String(result.id);
   const idEl = document.createElement('div');
   idEl.className = 'search-result-id';
-  idEl.textContent = `${result.title ? `${result.title} · ` : '手记 '}${result.id}${result.kind === 'pad-id' ? ' · 直达' : ''}`;
+  const kindTag = result.kind === 'pad-id' ? ' · 直达' : result.kind === 'meta-filter' ? ' · 筛选' : '';
+  idEl.textContent = `${result.title ? `${result.title} · ` : '手记 '}${result.id}${kindTag}`;
   const snippet = document.createElement('div');
   snippet.className = 'search-result-snippet';
-  appendSnippet(snippet, result.snippet, result.content);
+  if (result.kind === 'meta-filter') {
+    const pad = findPad(result.id);
+    const parts = [];
+    if (pad?.pinned) parts.push('已置顶');
+    if (pad?.folder) parts.push(`分组：${pad.folder}`);
+    if (pad?.tags?.length) parts.push(pad.tags.map((t) => `#${t}`).join(' '));
+    snippet.textContent = parts.join(' · ') || '匹配当前筛选条件';
+  } else {
+    appendSnippet(snippet, result.snippet, result.content);
+  }
   btn.append(idEl, snippet);
   btn.addEventListener('click', async () => {
     const padId = Number(btn.dataset.padId);

@@ -28,8 +28,18 @@ const {
   TRASH_TTL_DAYS,
   FTS_SYNC_DEBOUNCE_MS,
 } = require('../config');
-const { derivePadTitle, normalizePadTitle, titleLength, TITLE_MAX } = require('../utils/padTitle');
+const {
+  derivePadTitle,
+  normalizePadTitle,
+  normalizeFolder,
+  normalizeTags,
+  titleLength,
+  TITLE_MAX,
+} = require('../utils/padTitle');
+const { rebaseDisjoint } = require('../utils/otRebase');
 import type VersionService = require('./versionService');
+
+const MAX_RECENT_VERSIONS = 16;
 
 class PadService {
   store: DataStore;
@@ -42,6 +52,7 @@ class PadService {
   // avoid rebuilding its internal tables on every incoming patch.
   dmp: any;
   patchReceipts: Map<string, { padId: number; resultVersion: number; expires: number }>;
+  private recentVersions: Map<number, Map<number, string>>;
   // Derived titles that a `pad-updated` frame has already announced, per pad,
   // and the pending debounced announces. A tab label only changes when the
   // body's first line does, so the frames are rare compared to edits.
@@ -63,6 +74,7 @@ class PadService {
     this.versionService = versionService;
     this.dmp = null;
     this.patchReceipts = new Map();
+    this.recentVersions = new Map();
     this.unlockTokens = new Map();
     this.announcedTitles = new Map();
     this.lastTitleHeads = new Map();
@@ -88,6 +100,13 @@ class PadService {
       hasPassword: !!pad.password,
       createdAt: pad.createdAt,
       ownerUserId: pad.ownerUserId || null,
+      ...(!pad.password
+        ? {
+            folder: pad.folder ?? null,
+            tags: pad.tags ?? [],
+            pinned: Boolean(pad.pinned),
+          }
+        : {}),
     };
   }
 
@@ -98,6 +117,25 @@ class PadService {
    */
   private titleOf(pad: Pad): string | null {
     return pad.title || derivePadTitle(pad.head ?? pad.text) || null;
+  }
+
+  private recordVersionSnapshot(padId: number, version: number, text: string): void {
+    let history = this.recentVersions.get(padId);
+    if (!history) {
+      history = new Map();
+      this.recentVersions.set(padId, history);
+    }
+    history.delete(version);
+    history.set(version, text);
+    while (history.size > MAX_RECENT_VERSIONS) {
+      const oldest = history.keys().next().value;
+      if (oldest === undefined) break;
+      history.delete(oldest);
+    }
+  }
+
+  private clearRecentVersions(padId: number): void {
+    this.recentVersions.delete(padId);
   }
 
   private getDmp(): any {
@@ -154,24 +192,69 @@ class PadService {
     padId: number,
     rawTitle: string | null
   ) {
+    return this.updatePadMeta(userId, isAdminUser, padId, { title: rawTitle });
+  }
+
+  /**
+   * 更新便签元信息（标题、文件夹、标签、置顶状态）。
+   * 需要管理级权限；未提供任何字段时返回 400。
+   */
+  async updatePadMeta(
+    userId: string | null,
+    isAdminUser: boolean,
+    padId: number,
+    rawPatch: { title?: string | null; folder?: string | null; tags?: string[]; pinned?: boolean }
+  ) {
     const pad = this.store.findPadMetaById(padId);
     if (!pad) throw NotFoundError('Pad not found');
     if (!this.canManagePad(userId, isAdminUser, pad)) {
       if (!userId) throw UnauthorizedError('Authentication required');
       throw ForbiddenError('Access denied');
     }
-    const title = rawTitle == null ? null : normalizePadTitle(rawTitle);
-    if (title && titleLength(title) > TITLE_MAX) {
-      throw BadRequestError(`Title is too long (max ${TITLE_MAX} characters)`);
+    const patch: {
+      title?: string | null;
+      folder?: string | null;
+      tags?: string[];
+      pinned?: boolean;
+    } = {};
+    let hasField = false;
+    if (rawPatch.title !== undefined) {
+      const title = rawPatch.title == null ? null : normalizePadTitle(rawPatch.title);
+      if (title && titleLength(title) > TITLE_MAX) {
+        throw BadRequestError(`Title is too long (max ${TITLE_MAX} characters)`);
+      }
+      patch.title = title;
+      hasField = true;
     }
-    const updated = this.store.updatePadTitle(padId, title);
+    if (rawPatch.folder !== undefined) {
+      patch.folder = normalizeFolder(rawPatch.folder);
+      hasField = true;
+    }
+    if (rawPatch.tags !== undefined) {
+      patch.tags = normalizeTags(rawPatch.tags);
+      hasField = true;
+    }
+    if (rawPatch.pinned !== undefined) {
+      patch.pinned = Boolean(rawPatch.pinned);
+      hasField = true;
+    }
+    if (!hasField) {
+      throw BadRequestError('At least one metadata field is required');
+    }
+    const updated = this.store.updatePadMeta(padId, patch);
     if (!updated) throw NotFoundError('Pad not found');
-    // Immediate, unlike the debounced announce of a derived title: the user
-    // just asked for this one and should see every tab update at once.
-    this.announcedTitles.delete(padId);
-    this.lastTitleHeads.delete(padId);
+    if (patch.title !== undefined) {
+      this.announcedTitles.delete(padId);
+      this.lastTitleHeads.delete(padId);
+    }
     this.broadcastPadEvent(updated, { type: 'pad-updated', pad: this.padMeta(updated) });
-    return { ok: true, title };
+    return {
+      ok: true,
+      title: updated.title,
+      folder: updated.folder,
+      tags: updated.tags,
+      pinned: updated.pinned,
+    };
   }
 
   createUnlockToken(padId: number): string {
@@ -267,6 +350,9 @@ class PadService {
         ...this.padMeta(pad),
         title: unlocked.has(pad.id) ? this.titleOf(pad) : null,
         explicitTitle: unlocked.has(pad.id) ? pad.title : null,
+        folder: unlocked.has(pad.id) ? (pad.folder ?? null) : null,
+        tags: unlocked.has(pad.id) ? (pad.tags ?? []) : [],
+        pinned: unlocked.has(pad.id) ? Boolean(pad.pinned) : false,
       })),
       files,
       userCode: userId || null,
@@ -337,7 +423,26 @@ class PadService {
         )
         .map((pad) => [pad.id, pad])
     );
-    if (/^\d+$/.test(raw)) {
+    const rawTokens = raw.split(/\s+/).filter(Boolean);
+    const tagFilters: string[] = [];
+    let folderFilter: string | null = null;
+    const textTokens: string[] = [];
+    for (const token of rawTokens) {
+      const lower = token.toLowerCase();
+      if (lower.startsWith('tag:') && token.length > 4) {
+        const tag = token.slice(4).replace(/^#+/, '').trim().toLowerCase();
+        if (tag) tagFilters.push(tag);
+        continue;
+      }
+      if (lower.startsWith('folder:') && token.length > 7) {
+        folderFilter = token.slice(7).trim().toLowerCase();
+        continue;
+      }
+      textTokens.push(token);
+    }
+
+    const hasMetaFilter = tagFilters.length > 0 || folderFilter !== null;
+    if (!hasMetaFilter && /^\d+$/.test(raw)) {
       const pad = accessible.find(({ id }) => id === Number(raw));
       if (pad)
         results.push({
@@ -346,10 +451,42 @@ class PadService {
           title: readable.has(pad.id) ? this.titleOf(pad) : null,
         });
     }
-    const padIds = [...readable.keys()];
+
+    const filteredPads = [...readable.values()].filter((pad) => {
+      if (tagFilters.length > 0) {
+        const lowerTags = new Set((pad.tags || []).map((t) => t.toLowerCase()));
+        if (!tagFilters.every((tf) => lowerTags.has(tf))) return false;
+      }
+      if (folderFilter !== null) {
+        const f = (pad.folder || '').toLowerCase();
+        if (folderFilter === 'none' || folderFilter === '未分组') {
+          if (f !== '') return false;
+        } else if (f !== folderFilter) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    const padIds = filteredPads.map((p) => p.id);
     if (padIds.length === 0) return results;
 
-    const words = raw.split(/\s+/).filter(Boolean).slice(0, 10);
+    if (hasMetaFilter && textTokens.length === 0) {
+      const sorted = [...filteredPads].sort(
+        (a, b) => Number(b.pinned) - Number(a.pinned) || a.id - b.id
+      );
+      for (const pad of sorted.slice(0, 20)) {
+        results.push({
+          id: pad.id,
+          title: this.titleOf(pad),
+          kind: 'meta-filter',
+        });
+      }
+      return results;
+    }
+
+    const words = textTokens.slice(0, 10);
+    if (words.length === 0) return results;
     const long = words.filter((w) => Array.from(w).length >= 3);
     const short = words.filter((w) => Array.from(w).length < 3);
 
@@ -441,9 +578,6 @@ class PadService {
     if (baseVersion == null) {
       return { ok: false, missingBaseVersion: true, pad };
     }
-    if (pad.textVersion !== baseVersion) {
-      return { ok: false, pad };
-    }
 
     const dmp = this.getDmp();
     let patches;
@@ -456,32 +590,53 @@ class PadService {
     if (!Array.isArray(patches) || patches.length === 0) {
       return { ok: false, pad };
     }
-    const [newText, results] = dmp.patch_apply(patches, pad.text);
-    if (!Array.isArray(results) || results.some((r) => !r) || newText === pad.text) {
-      logger.warn('applyPatch: patch_apply failed', { padId, results });
+
+    let nextText: string;
+    let outboundPatchText = patchText;
+    let rebased = false;
+
+    if (pad.textVersion === baseVersion) {
+      const [appliedText, results] = dmp.patch_apply(patches, pad.text);
+      if (!Array.isArray(results) || results.some((r: boolean) => !r) || appliedText === pad.text) {
+        logger.warn('applyPatch: patch_apply failed', { padId, results });
+        return { ok: false, pad };
+      }
+      nextText = appliedText;
+    } else if (baseVersion < pad.textVersion) {
+      const baseText = this.recentVersions.get(padId)?.get(baseVersion);
+      if (baseText === undefined) {
+        return { ok: false, pad };
+      }
+      const [clientText, results] = dmp.patch_apply(patches, baseText);
+      if (!Array.isArray(results) || results.some((r: boolean) => !r) || clientText === baseText) {
+        return { ok: false, pad };
+      }
+      const transformed = rebaseDisjoint(dmp, baseText, pad.text, clientText);
+      if (!transformed) {
+        return { ok: false, pad };
+      }
+      nextText = transformed.mergedText;
+      outboundPatchText = transformed.serverPatchText;
+      rebased = true;
+    } else {
       return { ok: false, pad };
     }
 
-    // Enforce the same body-size ceiling the HTTP path enforces in the Zod
-    // schema (100k chars). WS frames bypass Express body parsing, so without
-    // this an anonymous client could grow the pad / FTS index without bound.
-    if (newText.length > 100000) {
+    if (nextText.length > 100000) {
       logger.warn('applyPatch: resulting text exceeds 100000 char limit', {
         padId,
-        length: newText.length,
+        length: nextText.length,
       });
       return { ok: false, tooLarge: true, pad };
     }
 
-    const updated = this.store.updatePadText(padId, newText);
+    this.recordVersionSnapshot(padId, pad.textVersion, pad.text);
+    const updated = this.store.updatePadText(padId, nextText);
     if (!updated) {
       logger.warn('applyPatch: updatePadText returned null', { padId });
       return { ok: false, pad };
     }
-    // Throttled revision snapshot (R1). Reads only meta the write already
-    // returned; a snapshot fires at most once per interval/version-gap.
     this.versionService.maybeSnapshot(updated, userId);
-    // A write to the first line renames an unnamed pad for everyone looking at it.
     this.announceTitleIfChanged(updated);
 
     if (receiptKey) {
@@ -498,27 +653,19 @@ class PadService {
       }
     }
 
-    // One frame per edit, diff-only. The receiver rebuilds the body by
-    // applying the patch to its shadow; a receiver that can't apply it
-    // cleanly resyncs via the HTTP pad-text endpoint. Carrying the
-    // authoritative body here too meant every keystroke shipped the whole
-    // document to every other client — on a 100KB pad with four peers that
-    // is ~400KB of outbound JSON per character typed, vs a few bytes of
-    // diff. The body in the frame was only ever a shortcut: the failure
-    // path (patch_apply fails → loadPadContent()) already covers recovery.
     this.broadcast.toPad(
       padId,
       {
         type: 'patch',
         padId,
-        data: patchText,
+        data: outboundPatchText,
         textVersion: updated.textVersion,
         senderId: excludeWsId || null,
         operationId: operationId || undefined,
       },
       excludeWsId
     );
-    return { ok: true, pad: updated };
+    return { ok: true, rebased, pad: updated };
   }
 
   async updateText(
@@ -551,6 +698,9 @@ class PadService {
       const full = this.store.findPadById(padId);
       return { ok: false, conflict: true, pad: full || pad };
     }
+
+    const prevFull = this.store.findPadById(padId);
+    if (prevFull) this.recordVersionSnapshot(padId, prevFull.textVersion, prevFull.text);
 
     const updated = this.store.updatePadText(padId, text);
     if (!updated) throw NotFoundError('Pad not found');
@@ -629,6 +779,7 @@ class PadService {
     }
 
     this.revokeUnlockTokensForPad(padId);
+    this.clearRecentVersions(padId);
 
     let newToken = null;
     const clients = this.getPadClients ? this.getPadClients(padId) : undefined;
@@ -680,6 +831,7 @@ class PadService {
     this.versionService.forceSnapshot(pad, userId);
 
     this.store.softDeletePad(padId, Date.now());
+    this.clearRecentVersions(padId);
     this.announcedTitles.delete(padId);
     this.lastTitleHeads.delete(padId);
     clearTimeout(this.titleTimers.get(padId));
@@ -812,6 +964,9 @@ class PadService {
         hasPassword: !!p.password,
         charCount: p.charCount,
         title: p.password ? null : this.titleOf(p),
+        folder: p.password ? null : (p.folder ?? null),
+        tags: p.password ? [] : (p.tags ?? []),
+        pinned: p.password ? false : Boolean(p.pinned),
       }));
   }
 
@@ -834,6 +989,7 @@ class PadService {
     }
     const restored = this.store.restorePad(padId);
     if (!restored) throw new AppError('Pad is not in the trash', 409, 'not-in-trash');
+    this.clearRecentVersions(padId);
     this.broadcastPadEvent(restored, { type: 'pad-restored', pad: this.padMeta(restored) });
     return { ok: true, pad: this.padMeta(restored) };
   }
@@ -857,6 +1013,7 @@ class PadService {
     }
     this.announcedTitles.delete(padId);
     this.lastTitleHeads.delete(padId);
+    this.clearRecentVersions(padId);
     await Promise.all(
       filesToDelete.map((file) => {
         try {

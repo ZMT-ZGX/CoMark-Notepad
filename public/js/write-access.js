@@ -8,6 +8,7 @@
 // Web Storage so break-glass credentials never survive reload or leak via storage).
 import { state, $, showToast } from './core.js';
 import { openModal, closeModal, withPending } from './modal-manager.js';
+import { setEditorToolbarReadOnly } from './editor-ux.js';
 import {
   fetchWriteStatus,
   redeemPassphraseApi,
@@ -48,6 +49,7 @@ function applyReadOnlyMode() {
     if (btn.tagName === 'INPUT') btn.disabled = ro;
     else btn.toggleAttribute('disabled', ro);
   }
+  setEditorToolbarReadOnly(ro);
   // Writable-state chip (gated mode + grant held): shows remaining days and
   // the release button. Without the chip the release action is reachable
   // from no UI at all — the API exists but no element bound to it.

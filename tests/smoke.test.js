@@ -839,3 +839,112 @@ test('trash restore enforces MAX_PADS ceiling and download neutralizes active HT
     await stopServer(server);
   }
 });
+
+test('organization metadata: folder/tags/pinned CRUD, search filters, and locked zero-leak', async () => {
+  const server = await startServer({ FTS_SYNC_DEBOUNCE_MS: '50' }, { bootstrap: false });
+  try {
+    const reg = await fetch(`${server.baseUrl}/api/auth/register`, { method: 'POST' });
+    const Cookie = reg.headers.get('set-cookie').split(';')[0];
+
+    const p1 = (await fetchJson(server.baseUrl, '/api/pads', { method: 'POST', headers: { Cookie } })).body.id;
+    const p2 = (await fetchJson(server.baseUrl, '/api/pads', { method: 'POST', headers: { Cookie } })).body.id;
+
+    // Validation: empty patch rejected (400), >8 unique tags rejected (400)
+    const emptyPatch = await fetchJson(server.baseUrl, `/api/pads/${p1}`, {
+      method: 'PATCH',
+      headers: { Cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(emptyPatch.response.status, 400);
+
+    const tooManyTags = await fetchJson(server.baseUrl, `/api/pads/${p1}`, {
+      method: 'PATCH',
+      headers: { Cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tags: ['t1', 't2', 't3', 't4', 't5', 't6', 't7', 't8', 't9'] }),
+    });
+    assert.equal(tooManyTags.response.status, 400);
+
+    // Update metadata (normalizes # prefix and deduplicates case-insensitively)
+    const meta1 = await fetchJson(server.baseUrl, `/api/pads/${p1}`, {
+      method: 'PATCH',
+      headers: { Cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Architecture Spec', folder: 'Design', tags: ['#OT', 'ot', 'WS'], pinned: true }),
+    });
+    assert.equal(meta1.response.status, 200);
+    assert.equal(meta1.body.folder, 'Design');
+    assert.deepEqual(meta1.body.tags, ['OT', 'WS']);
+    assert.equal(meta1.body.pinned, true);
+
+    await fetchJson(server.baseUrl, `/api/pads/${p2}/text`, {
+      method: 'POST',
+      headers: { Cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'General notes body', baseVersion: 0 }),
+    });
+
+    const stateRes = await fetchJson(server.baseUrl, '/api/state', { headers: { Cookie } });
+    const s1 = stateRes.body.pads.find((p) => p.id === p1);
+    assert.equal(s1.folder, 'Design');
+    assert.deepEqual(s1.tags, ['OT', 'WS']);
+    assert.equal(s1.pinned, true);
+
+    // Filter queries work for unlocked pads
+    const byTag = await fetchJson(server.baseUrl, '/api/search?q=tag:ot', { headers: { Cookie } });
+    assert.deepEqual(byTag.body.results.map((r) => r.id), [p1]);
+    const byFolder = await fetchJson(server.baseUrl, '/api/search?q=folder:design', { headers: { Cookie } });
+    assert.deepEqual(byFolder.body.results.map((r) => r.id), [p1]);
+
+    // Lock p1 and drop token: metadata must be completely hidden from state, search, and trash
+    const lockRes = await fetchJson(server.baseUrl, `/api/pads/${p1}/password`, {
+      method: 'POST',
+      headers: { Cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'secret-lock' }),
+    });
+    assert.equal(lockRes.response.status, 200);
+
+    const lockedState = await fetchJson(server.baseUrl, '/api/state', { headers: { Cookie } });
+    const lockedPad = lockedState.body.pads.find((p) => p.id === p1);
+    assert.equal(lockedPad.hasPassword, true);
+    assert.equal(lockedPad.title, null);
+    assert.equal(lockedPad.folder, null);
+    assert.deepEqual(lockedPad.tags, []);
+    assert.equal(lockedPad.pinned, false);
+
+    const lockedSearch = await fetchJson(server.baseUrl, '/api/search?q=folder:design', { headers: { Cookie } });
+    assert.equal(lockedSearch.body.results.length, 0);
+
+    await fetchJson(server.baseUrl, `/api/pads/${p1}`, { method: 'DELETE', headers: { Cookie } });
+    const trash = await fetchJson(server.baseUrl, '/api/trash', { headers: { Cookie } });
+    const trashed = trash.body.find((p) => p.id === p1);
+    assert.equal(trashed.title, null);
+    assert.equal(trashed.folder, null);
+    assert.deepEqual(trashed.tags, []);
+    assert.equal(trashed.pinned, false);
+  } finally {
+    await stopServer(server);
+  }
+});
+
+test('PWA endpoints serve valid manifest.json, icon.svg, and uncached sw.js skipping /api/', async () => {
+  const server = await startServer({}, { bootstrap: false });
+  try {
+    const manifestRes = await fetch(`${server.baseUrl}/manifest.json`);
+    assert.equal(manifestRes.status, 200);
+    const manifest = await manifestRes.json();
+    assert.equal(manifest.start_url, '/');
+    assert.equal(manifest.display, 'standalone');
+    assert.ok(Array.isArray(manifest.icons) && manifest.icons[0].src === '/icon.svg');
+
+    const iconRes = await fetch(`${server.baseUrl}/icon.svg`);
+    assert.equal(iconRes.status, 200);
+    const svg = await iconRes.text();
+    assert.ok(svg.includes('<svg'));
+
+    const swRes = await fetch(`${server.baseUrl}/sw.js`);
+    assert.equal(swRes.status, 200);
+    assert.match(swRes.headers.get('cache-control') || '', /no-cache/);
+    const swText = await swRes.text();
+    assert.ok(swText.includes("'/api/'"));
+  } finally {
+    await stopServer(server);
+  }
+});
