@@ -1,7 +1,0 @@
-dist/
-node_modules/
-data/
-*.png
-*.log
-.logs/
-public/js/

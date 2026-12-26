@@ -2,6 +2,47 @@
 
 All notable changes to this project are documented in this file. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.0.0] - 2026-12-26
+
+> **2.0 大版本更新 — 纯 Rust 后端全面重写**：将后端从 Node.js 22 / Express 5 全面重写为纯 Rust（`axum 0.8` + `tokio` + bundled `rusqlite`），消除 Node.js 运行时依赖并提供独立子进程隔离的文档转换与内置备份/恢复校验 CLI。**MAJOR 版本说明**：运行时与部署/运维命令变更为单一 Rust 二进制，但**原位 100% 兼容** v1.x SQLite Schema、`store.json` 迁移、`scrypt` 密码哈希、HMAC-SHA256 会话 Cookie、HTTP/WebSocket 协议与 `public/` 原生前端 + PWA。门禁：`cargo test` **52/52**、`cargo clippy --all-targets -- -D warnings` **0 警告**、上游 Node HTTP/WS 兼容测试 **72/72** + 适配转换/备份测试 **3/3**、Playwright E2E **30/30**（`--retries=0`），发布二进制约 **15 MB**。
+
+### 破坏性 / 架构级变更（运行时与运维）
+
+- **单二进制替代 Node.js 后端**（`Cargo.toml`、`src/main.rs`、`Dockerfile`、`docker-compose.yml`）：不再需要 Node.js 运行时与 `NODE_OPTIONS`；`Dockerfile` 切换为 `rust:1-slim-bookworm` → `debian:bookworm-slim` 多阶段构建并启用 `cargo build --release --locked`；`docker-compose.yml` 默认 `mem_limit` 收敛为 `1024m`。
+- **内置 CLI 子命令替代外部脚本**（`src/backup.rs`、`src/convert/worker.rs`）：移除对 `scripts/sqlite-backup.js`、`better-sqlite3` 与 `convert-worker.js` 的依赖，统一由 `comark-notepad backup`、`comark-notepad verify-restore <incoming_dir>` 与 `comark-notepad convert-worker` 提供。
+- **脚本与健康检查去 `wget` 化**（`scripts/deploy.sh`、`scripts/restore.sh`、`scripts/backup-drill.sh`、`Dockerfile`）：健康探针与容器演练统一改用 `curl -sf`；`backup-drill.sh` 重写为纯 `bash` + `curl`（宿主机经 `DRILL_STATE` 传递状态与 base64 校验）。
+- **日志与配置补充**（`src/main.rs`、`.env.example`）：生产模式输出 `tracing` JSON 结构化日志，支持 `LOG_LEVEL`（兼容 `fatal`/`silent`）与更高优先级的 `RUST_LOG`，补充 `PUBLIC_DIR`、`CONVERT_MAX_CONCURRENT`、`CONVERT_WORKER_HEAP_MB` 文档说明。
+- **CI 切换为 Rust 流水线**（`.github/workflows/ci.yml`）：涵盖 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`bash -n scripts/*.sh`、`cargo test --locked`、`cargo build --release --locked`、Docker 构建就绪探测与 `backup-drill.sh` 演练。
+
+### 协议兼容性与安全加固
+
+- **HTTP 路由、响应头与校验对齐**（`src/routes/mod.rs`、`src/middleware/validate.rs`、`src/middleware/security.rs`、`src/routes/files.rs`）：
+  - 补齐尾斜杠路由回退、`OPTIONS`（200 + `Allow`）、错误方法返回 JSON `404`、重复 `?q=a&q=b` 搜索、`null` JSON 体视作 `{}`、`ParsedJsonBody`（限流与 CSRF 先于 JSON 对象校验）及严格 JS 安全整数边界。
+  - 补齐 4 项 Helmet 头（`strict-transport-security`、`origin-agent-cluster`、`x-download-options`、`x-xss-protection`）、`RateLimit-Policy` 与 429 `Retry-After`；`/vendor/*` 仅对 2xx 施加 7 天缓存；`html_cache_middleware` 在 `304` 上保留 `no-store`。
+  - `GET /api/files/:id` 补齐 `Accept-Ranges: bytes`、单区间 `Range`（`206` / `416`）、`ETag`、`Last-Modified` 与 `If-None-Match` / `If-Modified-Since`（`304`）。
+  - 解决提前 403 multipart 上传丢弃请求体导致的 `EPIPE`（排空最多 256 KiB 尾部），负 `padId` 严格返回 `404`；`parse_cookies_from_headers` 与 `extract_pad_tokens` 兼容 HTTP/2 拆分多条同名请求头；`expiresInHours` 序列化为 JSON 整数；`Internal Server Error` 首字母规范化。
+- **WebSocket 稳定性与关闭帧保障**（`src/ws/connections.rs`、`src/ws/handlers.rs`、`src/ws/mod.rs`）：
+  - 支持任意非 `/api` 路径 WS 升级（帧上限 2 MiB），加锁 Pad `auth` 握手期间回复 `Ping`/`Pong`。
+  - 关闭信号改走独立不可丢弃的 `watch::Sender<Option<WsCloseSignal>>`（`select! biased` 优先于 1024 容量发送队列），并新增 `send_and_close` 确保发送队列饱和时仍先发出 `write-denied` 文本帧再发 `Close(4405)`。
+- **数据层与算法修复**（`src/state.rs`、`src/utils/dmp.rs`、`src/db/pads.rs`、`src/backup.rs`）：
+  - 降级 DB 启动仍尝试从 `revoked_tokens` 恢复已吊销会话令牌；`match_bitap` 修复阈值外远距离精确匹配误命中及分词/空行边界；`like_snippet` 修复土耳其语 `İ` 等多字节大小写折叠切片问题；收紧 `verify_snapshot` 表存在性、文件名白名单及负数大小校验。
+
+### 纯 Rust 文档转换引擎升级
+
+- **子进程隔离与内存限额**（`src/convert/worker.rs`、`src/services/convert_service.rs`）：单线程 `convert-worker` 在 Unix 下施加 `RLIMIT_AS = (max(64, CONVERT_WORKER_HEAP_MB) + 128) MiB`，父进程通过 `kill_on_drop` 超时强杀并立即释放并发槽与文件锁，自动清理 `.md.part` 临时文件。
+- **归档与格式解析修复**（`src/convert/`）：
+  - `archive.rs` 新增 ZIP64 EOCD Locator / EOCD / Extra Field `0x0001` 解析并维持两层 ZIP 炸弹上限。
+  - `xlsx.rs` 支持 `date1904`、样式日期序列化为 ISO-8601（实测 `45658` → `2025-01-01`）、跳过 `<rPh>` 注音、忽略虚高 `<dimension ref>` 并规范化相对/反斜杠关系路径。
+  - `docx.rs` 支持 `word/styles.xml`（含 `basedOn`/`outlineLvl`）、`word/numbering.xml`（有序/无序/多级列表）、脚注尾注、嵌套 `<w:p>` 栈、跳过 `<mc:Fallback>`/`<w:del>` 及行内空白外置。
+  - `html.rs` 补齐嵌套列表与 `<ol start>`、多反引号行内代码、语义块分隔、安全 Markdown 转义、无分号/零填充数字实体解码及表格错误透传。
+  - `pdf.rs` 扫描前 1024 字节 `%PDF-` 偏移、尝试空密码解密、支持 `Do` Form XObject（深度上限与循环检测）、`/Differences` 字形映射与按 Y 阈值合并同行字体切换（实测 Chrome PDF 行内粗体保持同行）。
+  - `csv_table.rs` 与 `pptx.rs` 修复 EOF 尾行边界与数字实体长度上限问题。
+
+### 文档与回归测试
+
+- **全面更新文档体系**：重构中英文项目介绍页（[README.md](README.md)、[README.en.md](README.en.md)），更新 [CHANGELOG.md](CHANGELOG.md)、[SECURITY.md](SECURITY.md)、[CONTRIBUTING.md](CONTRIBUTING.md)、[AGENTS.md](AGENTS.md)、[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)（含 v1.x 平滑升级指引），并在 4 份历史专项文档顶部标注 v2.0.0 归档说明。
+- **新增 Rust 回归测试**（`tests/review_regressions.rs`）：补充提前 403 multipart 排空、DMP 越界拒配、降级 DB 令牌吊销、多条 Cookie/X-Pad-Token、WS 2 MiB 与队列满强关、`convert-worker` 子进程与超时释放、HTTP Range/304/尾斜杠/Helmet/重试头、ZIP64/XLSX/DOCX/HTML/PDF 以及 `verify-restore` CLI 退出码等全套测试（共 **52** 项）。
+
 ## [1.9.0] - 2026-12-08
 
 > 为了什么：在不引入任何新运行时依赖的前提下，补齐重度用户的 Markdown 写作手感、高并发下无重叠冲突的自动融合能力、面向多手记的知识组织体验以及零依赖极简 PWA，同时完善开源项目信任文档与真实界面展示。MINOR 版本：向下兼容既有协议与数据库（自动补列迁移，默认 `MAX_PADS=50`），无破坏性变更。门禁：集成测试 **86/86**、Playwright E2E **30/30**、`npm audit` **0** 漏洞。

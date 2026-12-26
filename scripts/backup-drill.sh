@@ -60,11 +60,7 @@ EOF
 wait_ready() {
   local attempt
   for ((attempt = 1; attempt <= 60; attempt++)); do
-    if docker exec "$container" node -e '
-      fetch(`http://localhost:${process.env.PORT}/api/health/ready`, { signal: AbortSignal.timeout(1000) })
-        .then((res) => { if (!res.ok) process.exitCode = 1; })
-        .catch(() => { process.exitCode = 1; });
-    ' >/dev/null 2>&1; then
+    if docker exec "$container" sh -c 'curl -sf --max-time 2 "http://127.0.0.1:${PORT:-8000}/api/health/ready" >/dev/null' >/dev/null 2>&1; then
       return
     fi
     sleep 1
@@ -74,98 +70,154 @@ wait_ready() {
 }
 
 fixture() {
-  docker exec -i "$container" node - "$@" <<'JS'
-const assert = require('node:assert/strict');
-const { randomBytes, randomUUID } = require('node:crypto');
-const fs = require('node:fs');
+  docker exec -i -e DRILL_STATE="${2:-}" "$container" bash -s -- "$1" <<'BASH'
+set -euo pipefail
 
-async function main() {
-  const [stage, stateJson = '{}'] = process.argv.slice(2);
-  const state = JSON.parse(stateJson);
-  const base = `http://localhost:${process.env.PORT}`;
+stage="${1:-}"
+state_file="/tmp/drill-state.env"
+base="http://127.0.0.1:${PORT:-8000}"
 
-  async function request(path, { method = 'GET', json, form, status = 200 } = {}) {
-    const headers = { Origin: process.env.PUBLIC_ORIGIN };
-    if (state.cookie) headers.Cookie = state.cookie;
-    if (json !== undefined) headers['Content-Type'] = 'application/json';
-    const res = await fetch(`${base}${path}`, {
-      method,
-      headers,
-      body: json === undefined ? form : JSON.stringify(json),
-      signal: AbortSignal.timeout(5000),
-    });
-    assert.equal(res.status, status, `${method} ${path}: ${res.status} ${res.statusText}`);
-    return res;
-  }
-
-  async function write(text, baseVersion) {
-    const res = await request(`/api/pads/${state.padId}/text`, {
-      method: 'PUT',
-      json: { text, baseVersion },
-    });
-    return (await res.json()).textVersion;
-  }
-
-  async function upload(bytes, filename) {
-    const form = new FormData();
-    form.append('padId', String(state.padId));
-    form.append('file', new Blob([bytes], { type: 'application/octet-stream' }), filename);
-    return (await request('/api/upload', { method: 'POST', form })).json();
-  }
-
-  if (stage === 'seed') {
-    const register = await request('/api/auth/register', { method: 'POST', json: {} });
-    state.cookie = register.headers.get('Set-Cookie').split(';')[0];
-    await request('/api/write-access/redeem', {
-      method: 'POST',
-      json: { passphrase: process.env.WRITE_PASSPHRASES },
-    });
-    const pad = await (await request('/api/pads', { method: 'POST' })).json();
-    state.padId = pad.id;
-    state.title = 'Backup drill title';
-    await request(`/api/pads/${state.padId}`, { method: 'PATCH', json: { title: state.title } });
-    state.text = `Before backup ${randomUUID()}`;
-    state.textVersion = await write(state.text, pad.textVersion);
-    const bytes = randomBytes(1024);
-    state.originalFileId = (await upload(bytes, 'before.bin')).id;
-    state.originalBytes = bytes.toString('base64');
-    console.log(JSON.stringify(state));
-  } else if (stage === 'mutate') {
-    await request(`/api/pads/${state.padId}`, {
-      method: 'PATCH',
-      json: { title: 'Mutated title after backup' },
-    });
-    await write(`After backup ${randomUUID()}`, state.textVersion);
-    const file = await upload(randomBytes(128), 'after.bin');
-    state.laterFileId = file.id;
-    state.laterFilename = file.filename;
-    // A successful write after restore must use the grant from the snapshot.
-    await request('/api/write-access/release', { method: 'DELETE' });
-    console.log(JSON.stringify(state));
-  } else {
-    assert.equal(stage, 'verify');
-    const padPath = `/api/pads/${state.padId}`;
-    const pad = await (await request(padPath)).json();
-    assert.equal(pad.text, state.text, 'restored pad text');
-    assert.equal(pad.textVersion, state.textVersion, 'restored text version');
-    const st = await (await request('/api/state')).json();
-    assert.equal(st.pads.find((p) => p.id === state.padId)?.title, state.title, 'restored pad title');
-    const original = await request(`/api/files/${state.originalFileId}`);
-    assert.deepEqual(Buffer.from(await original.arrayBuffer()), Buffer.from(state.originalBytes, 'base64'));
-    await request(`/api/files/${state.laterFileId}`, { status: 404 });
-    assert.ok(!fs.existsSync(`/app/data/files/${state.laterFilename}`), 'post-backup upload survived on disk');
-    const text = `Write after restore ${randomUUID()}`;
-    assert.equal(await write(text, pad.textVersion), pad.textVersion + 1);
-    assert.equal((await (await request(padPath)).json()).text, text);
-    await upload(randomBytes(128), 'restored.bin');
-  }
+json_str() {
+  local json="$1" key="$2"
+  printf '%s' "$json" | grep -oE "\"${key}\":\"[^\"]*\"" | head -n1 | sed -E 's/^"[^"]+":"(.*)"$/\1/'
 }
 
-main().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
-JS
+json_num() {
+  local json="$1" key="$2"
+  printf '%s' "$json" | grep -oE "\"${key}\":[0-9]+" | head -n1 | cut -d: -f2
+}
+
+api_req() {
+  local method="$1" path="$2" expect="$3" body="${4:-}"
+  local hdr="/tmp/drill-hdr.$$" out="/tmp/drill-out.$$"
+  local args=(-sS --max-time 5 -D "$hdr" -o "$out" -w '%{http_code}' -X "$method" -H "Origin: ${PUBLIC_ORIGIN}")
+  if [[ -n "${cookie:-}" ]]; then
+    args+=(-H "Cookie: ${cookie}")
+  fi
+  if [[ -n "$body" ]]; then
+    args+=(-H 'Content-Type: application/json' --data "$body")
+  fi
+  local code
+  code="$(curl "${args[@]}" "${base}${path}")"
+  if [[ "$code" != "$expect" ]]; then
+    printf 'error: %s %s expected HTTP %s, got %s: %s\n' "$method" "$path" "$expect" "$code" "$(cat "$out")" >&2
+    rm -f "$hdr" "$out"
+    exit 1
+  fi
+  cat "$out"
+  rm -f "$hdr" "$out"
+}
+
+upload_file() {
+  local pad_id="$1" src="$2" name="$3"
+  local out="/tmp/drill-up.$$"
+  local code
+  code="$(curl -sS --max-time 5 -o "$out" -w '%{http_code}' \
+    -X POST \
+    -H "Origin: ${PUBLIC_ORIGIN}" \
+    -H "Cookie: ${cookie}" \
+    -F "padId=${pad_id}" \
+    -F "file=@${src};filename=${name}" \
+    "${base}/api/upload")"
+  if [[ "$code" != "200" ]]; then
+    printf 'error: POST /api/upload expected HTTP 200, got %s: %s\n' "$code" "$(cat "$out")" >&2
+    rm -f "$out"
+    exit 1
+  fi
+  cat "$out"
+  rm -f "$out"
+}
+
+write_text() {
+  local pad_id="$1" text="$2" base_version="$3"
+  local resp
+  resp="$(api_req PUT "/api/pads/${pad_id}/text" 200 "{\"text\":\"${text}\",\"baseVersion\":${base_version}}")"
+  json_num "$resp" textVersion
+}
+
+if [[ "$stage" == "seed" ]]; then
+  hdr="/tmp/drill-reg-hdr.$$"
+  out="/tmp/drill-reg-out.$$"
+  code="$(curl -sS --max-time 5 -D "$hdr" -o "$out" -w '%{http_code}' \
+    -X POST -H "Origin: ${PUBLIC_ORIGIN}" -H 'Content-Type: application/json' --data '{}' \
+    "${base}/api/auth/register")"
+  [[ "$code" == "200" ]] || { printf 'error: register failed (%s): %s\n' "$code" "$(cat "$out")" >&2; exit 1; }
+  cookie="$(grep -i '^set-cookie:' "$hdr" | head -n1 | sed -E 's/^[^:]+:[[:space:]]*([^;]+).*/\1/' | tr -d '\r')"
+  rm -f "$hdr" "$out"
+  [[ -n "$cookie" ]] || { printf 'error: missing Set-Cookie\n' >&2; exit 1; }
+
+  api_req POST /api/write-access/redeem 200 "{\"passphrase\":\"${WRITE_PASSPHRASES}\"}" >/dev/null
+  pad_json="$(api_req POST /api/pads 200)"
+  pad_id="$(json_num "$pad_json" id)"
+  pad_ver="$(json_num "$pad_json" textVersion)"
+  title="Backup drill title"
+  api_req PATCH "/api/pads/${pad_id}" 200 "{\"title\":\"${title}\"}" >/dev/null
+  text="Before backup $(cat /proc/sys/kernel/random/uuid)"
+  text_version="$(write_text "$pad_id" "$text" "$pad_ver")"
+
+  dd if=/dev/urandom of=/tmp/before.bin bs=1024 count=1 status=none
+  up_json="$(upload_file "$pad_id" /tmp/before.bin before.bin)"
+  original_file_id="$(json_str "$up_json" id)"
+  original_b64="$(base64 -w0 /tmp/before.bin 2>/dev/null || base64 /tmp/before.bin | tr -d '\n')"
+  rm -f /tmp/before.bin
+
+  printf 'cookie=%q\n' "$cookie"
+  printf 'pad_id=%q\n' "$pad_id"
+  printf 'title=%q\n' "$title"
+  printf 'text=%q\n' "$text"
+  printf 'text_version=%q\n' "$text_version"
+  printf 'original_file_id=%q\n' "$original_file_id"
+  printf 'original_b64=%q\n' "$original_b64"
+elif [[ "$stage" == "mutate" ]]; then
+  printf '%s\n' "$DRILL_STATE" > "$state_file"
+  # shellcheck disable=SC1090
+  source "$state_file"
+  rm -f "$state_file"
+  api_req PATCH "/api/pads/${pad_id}" 200 '{"title":"Mutated title after backup"}' >/dev/null
+  write_text "$pad_id" "After backup $(cat /proc/sys/kernel/random/uuid)" "$text_version" >/dev/null
+  dd if=/dev/urandom of=/tmp/after.bin bs=128 count=1 status=none
+  later_json="$(upload_file "$pad_id" /tmp/after.bin after.bin)"
+  rm -f /tmp/after.bin
+  later_file_id="$(json_str "$later_json" id)"
+  later_filename="$(json_str "$later_json" filename)"
+  api_req DELETE /api/write-access/release 200 >/dev/null
+
+  printf '%s\n' "$DRILL_STATE"
+  printf 'later_file_id=%q\n' "$later_file_id"
+  printf 'later_filename=%q\n' "$later_filename"
+else
+  [[ "$stage" == "verify" ]] || { printf 'error: unknown stage %s\n' "$stage" >&2; exit 1; }
+  printf '%s\n' "$DRILL_STATE" > "$state_file"
+  # shellcheck disable=SC1090
+  source "$state_file"
+  rm -f "$state_file"
+  pad_json="$(api_req GET "/api/pads/${pad_id}" 200)"
+  got_text="$(json_str "$pad_json" text)"
+  got_ver="$(json_num "$pad_json" textVersion)"
+  [[ "$got_text" == "$text" ]] || { printf 'error: restored pad text mismatch\n' >&2; exit 1; }
+  [[ "$got_ver" == "$text_version" ]] || { printf 'error: restored pad version mismatch\n' >&2; exit 1; }
+
+  state_json="$(api_req GET /api/state 200)"
+  printf '%s' "$state_json" | grep -qF "\"title\":\"${title}\"" || { printf 'error: restored pad title mismatch\n' >&2; exit 1; }
+
+  printf '%s' "$original_b64" | base64 -d > /tmp/expected-before.bin
+  api_req GET "/api/files/${original_file_id}" 200 > /tmp/got-before.bin
+  cmp -s /tmp/expected-before.bin /tmp/got-before.bin || { printf 'error: restored upload bytes mismatch\n' >&2; exit 1; }
+
+  api_req GET "/api/files/${later_file_id}" 404 >/dev/null
+  [[ ! -e "/app/data/files/${later_filename}" ]] || { printf 'error: post-backup upload survived on disk\n' >&2; exit 1; }
+
+  new_text="Write after restore $(cat /proc/sys/kernel/random/uuid)"
+  new_ver="$(write_text "$pad_id" "$new_text" "$got_ver")"
+  [[ "$new_ver" == "$((got_ver + 1))" ]] || { printf 'error: unexpected post-restore version\n' >&2; exit 1; }
+  check_json="$(api_req GET "/api/pads/${pad_id}" 200)"
+  [[ "$(json_str "$check_json" text)" == "$new_text" ]] || { printf 'error: post-restore text mismatch\n' >&2; exit 1; }
+
+  dd if=/dev/urandom of=/tmp/restored.bin bs=128 count=1 status=none
+  upload_file "$pad_id" /tmp/restored.bin restored.bin >/dev/null
+  rm -f /tmp/expected-before.bin /tmp/got-before.bin /tmp/restored.bin
+fi
+BASH
 }
 
 wait_ready

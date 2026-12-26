@@ -69,7 +69,7 @@ wait_healthy() {
   while [ "$elapsed" -lt "$HEALTH_TIMEOUT" ]; do
     local status
     status="$(container_status)"
-    if [ "$status" = "healthy" ] && docker exec "$APP_SERVICE" sh -c 'wget -qO /dev/null "http://127.0.0.1:${PORT:-8000}/api/health/ready"' >/dev/null 2>&1; then
+    if [ "$status" = "healthy" ] && docker exec "$APP_SERVICE" sh -c 'curl -sf "http://127.0.0.1:${PORT:-8000}/api/health/ready" >/dev/null' >/dev/null 2>&1; then
       echo "container healthy & ready after ${elapsed}s"
       return 0
     fi

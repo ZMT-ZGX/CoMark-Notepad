@@ -10,70 +10,63 @@ permissions:
   contents: read
 
 jobs:
-  lint:
+  check:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          node-version: 22
-          cache: 'npm'
+          components: rustfmt, clippy
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Type check
-        run: npm run typecheck
-
-      - name: Lint
-        run: npm run lint
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
 
       - name: Format check
-        run: npm run format:check
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Shell script syntax check
+        run: bash -n scripts/*.sh
 
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    strategy:
-      matrix:
-        node-version: [22]
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Setup Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: ${{ matrix.node-version }}
-          cache: 'npm'
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
 
-      - name: Run tests
-        run: npm test
+      - name: Run Rust test suite
+        run: cargo test --locked
 
-      - name: Audit dependencies
-        run: npm audit --audit-level=high
+      - name: Build release binary
+        run: cargo build --release --locked
 
   docker:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    needs: [lint, test]
+    timeout-minutes: 20
+    needs: [check, test]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Build Docker image
-        run: docker build -t collab-notepad .
+        run: docker build -t comark-notepad .
 
       - name: Test Docker image
         run: |
           docker run -d --name test-app -p 8000:8000 \
             -e SESSION_SECRET=test-secret \
             -e PUBLIC_ORIGIN=http://localhost:8000 \
-            collab-notepad
+            comark-notepad
           for i in $(seq 1 20); do
             if curl -sf http://localhost:8000/api/health/ready; then
               docker stop test-app && docker rm test-app && exit 0
@@ -84,31 +77,9 @@ jobs:
 
   backup-restore:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Run the isolated Docker backup and restore drill
         run: ./scripts/backup-drill.sh
-
-  e2e:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    needs: [lint, test]
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 22
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Install Playwright browsers
-        run: npx playwright install --with-deps chromium
-
-      - name: Run E2E tests
-        run: npx playwright test

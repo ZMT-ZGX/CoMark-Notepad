@@ -5,48 +5,44 @@
 ## 本地开发环境
 
 ### 环境要求
-- **Node.js**：`>= 22.3.0`（项目内置 `node --test` 与 `node:sqlite` / 原生运行特性）
-- **包管理器**：`npm`（请使用仓库锁定的 `package-lock.json`）
+- **Rust 工具链**：Rust stable（Edition 2021，可通过 `rustup` 安装；包含 `cargo`、`rustfmt` 与 `clippy`）
+- **前端**：零构建原生 HTML / CSS / ES Modules，无需 Node.js 运行时即可开发和部署后端
 
 ### 启动与常用命令
 
 ```bash
-# 安装依赖（含 Playwright 浏览器测试依赖）
-npm install
-
-# 开发模式（监听启动 TypeScript 服务端）
-npm run dev
+# 开发模式运行
+cargo run
 
 # 构建并在本地运行生产产物
-npm run build
-NODE_ENV=development PORT=8000 npm start
+cargo build --release --locked
+NODE_ENV=development PORT=8000 ./target/release/comark-notepad
 ```
 
 ## 设计与代码约束
 
-1. **零新增运行时依赖原则**：服务端与前端核心能力（协作合并、校验、PWA、编辑器工具栏等）优先采用零依赖或现有依赖实现；若确实需要新增 `dependencies`，请在 PR 中说明理由与体积/安全审计影响。
-2. **TypeScript 与代码风格**：
-   - `src/` 使用严格 TypeScript 编写，提交前必须通过 `npm run typecheck`、`npm run lint` 和 `npm run format:check`。
-   - 前端模块位于 `public/app.js`、`public/js/*.js` 及 `public/sw.js`，同样受 ESLint（含 `no-undef` 与 `no-restricted-syntax` 安全规则）约束。
-   - 严禁在 `src/` 其他文件中直接调用 `ws.close()`，所有连接关闭必须经过 `src/ws/close.ts` 的 `safeClose()`。
+1. **精简依赖原则**：服务端与前端核心能力（协作合并、校验、文档转换、PWA、编辑器工具栏等）优先使用标准库或现有 crate；新增依赖须在 PR 中说明理由、二进制体积及安全影响，并同步更新 `Cargo.lock`。
+2. **Rust 后端与原生前端约束**：
+   - `src/` 必须通过 `cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings`。
+   - 前端模块位于 `public/app.js`、`public/js/*.js` 及 `public/sw.js`，保持零框架原生 DOM API，不引入构建工具或 CDN 外链。
+   - WebSocket 连接关闭必须统一通过 `ClientHandle::safe_close()`、`send_and_close()` 或 `terminate()`（[src/ws/connections.rs](src/ws/connections.rs)），确保发送队列饱和时仍能可靠投递关闭信号且 reason 不超过 123 字节。
+   - 新增任何写接口必须接入 `require_write_access` 写门控（现有 14 条 HTTP 写路径 + 1 条 WS `patch`；`DELETE /api/invitations/:token` 保持豁免）。
 3. **测试先行与全量验证**：
-   - 修复缺陷或新增功能需同步补充集成测试（`tests/*.test.js`）或端到端测试（`tests/e2e/*.spec.ts`）。
-   - 加锁手记与写入门禁变更必须验证未授权场景零泄漏。
+   - 修复缺陷或新增功能需同步补充 Rust 集成/单元测试（`tests/*.rs`），并验证锁手记与写门控未授权场景零泄漏。
+   - 涉及运维脚本（`scripts/*.sh`）需通过 `bash -n` 语法检查，条件允许时执行 `./scripts/backup-drill.sh`。
 
 ## 提交前本地检查清单
 
 ```bash
-npm run format:check
-npm run typecheck
-npm run lint
-npm audit --audit-level=high
-npm test
-npm run test:e2e
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked
 bash -n scripts/*.sh
 ```
 
 ## 提交与 Pull Request 规范
 
-- 提交信息采用简洁语义格式，例如：`<type>(<scope>): <description>`（如 `feat(editor): add smart list continuation`、`fix(ws): preserve cursor on ot rebase`）。
+- 提交信息采用简洁语义格式，例如：`<type>(<scope>): <description>`（如 `feat(convert): support ZIP64 archives`、`fix(ws): deliver write-denied before close`）。
 - 每个 PR 尽量聚焦单一主题，并在描述中附上变动动机、测试覆盖范围与验证结果。
 - 发现安全漏洞请勿提交公开 PR，请查阅 [SECURITY.md](SECURITY.md) 私密上报。

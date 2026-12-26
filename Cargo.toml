@@ -1,0 +1,56 @@
+[package]
+name = "comark-notepad"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+description = "LAN real-time collaborative notepad with file sharing"
+
+[lib]
+name = "comark_notepad"
+path = "src/lib.rs"
+
+[[bin]]
+name = "comark-notepad"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["ws", "multipart", "macros"] }
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["fs"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+futures-util = "0.3"
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+hmac = "0.12"
+sha2 = "0.10"
+scrypt = "0.11"
+subtle = "2"
+rand = "0.8"
+base64 = "0.22"
+hex = "0.4"
+regex = "1"
+url = "2"
+flate2 = "1"
+quick-xml = "0.37"
+scraper = "0.22"
+lopdf = "0.35"
+qrcode = "0.14"
+unicode-normalization = "0.1"
+percent-encoding = "2"
+mime_guess = "2"
+if-addrs = "0.13"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "cookies", "rustls-tls"] }
+tokio-tungstenite = "0.26"
+tempfile = "3"

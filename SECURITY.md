@@ -6,7 +6,8 @@
 
 | 版本 | 支持状态 |
 | --- | --- |
-| 1.x (latest) | 支持 |
+| 2.x (latest) | 支持 |
+| 1.x | 历史版本（建议升级至 2.x） |
 | < 1.0 | 不再支持 |
 
 ## 漏洞报告流程
@@ -32,7 +33,7 @@
 
 CoMark-Notepad 默认面向局域网及受控小团队部署，设计上遵循以下防御约束：
 
-- **写权限门禁（`WRITE_ACCESS_MODE=gated`）**：未持有写权限（口令兑换或管理员授权成员）的访客全局处于只读状态；WebSocket 与 HTTP 写入口共享同一权限校验。
+- **写权限门禁（`WRITE_ACCESS_MODE=gated`）**：未持有写权限（口令兑换或管理员授权成员）的访客全局处于只读状态；WebSocket 与 HTTP 写入口共享同一权限校验（覆盖 14 条 HTTP 写路径与 WS `patch` 帧，撤回自己的邀请保持豁免）。
 - **加锁手记零泄漏**：设密手记在未出示有效 `X-Pad-Token` 前，其正文、派生标题、文件夹归类、标签、置顶状态、附件列表、历史版本与全文检索命中均对未解锁请求严格隐藏，且绝不写入客户端离线存储或 Service Worker 缓存。
-- **富文本与文件转换隔离**：Markdown 预览经 DOMPurify 严格清洗并限制 URI/属性；上传文件与 PDF/Office → Markdown 转换在独立 Worker 线程与超时/ZIP 炸弹配额限制下执行；客户端浏览器渲染 `iframe`/`script`/`svg` 等危险向量默认禁用。
-- **协议与资源防护**：生产模式强制 `SESSION_SECRET`、HMAC Cookie、CORS/Origin 校验、分级速率限制与 Per-IP WebSocket 连接上限（配合 `TRUST_PROXY_HOPS` 正确识别反代真实 IP）。
+- **富文本与文件转换隔离**：Markdown 预览经 DOMPurify 严格清洗并限制 URI/属性；上传文件与 PDF/Office → Markdown 转换在独立的 Rust `comark-notepad convert-worker` 子进程中执行（Unix 下施加 `RLIMIT_AS` 内存限制，超时即 `kill_on_drop` 强杀回收），内置两层 ZIP/ZIP64 炸弹配额防护；客户端浏览器渲染 `iframe`/`script`/`svg` 等危险向量默认禁用。
+- **协议与资源防护**：生产模式强制 `SESSION_SECRET`、HMAC Cookie、CORS/Origin 校验、分级速率限制（含 `RateLimit-Policy` / `Retry-After`）与 Per-IP WebSocket 连接上限（配合 `TRUST_PROXY_HOPS` 正确识别反代真实 IP），文件下载采用 MIME 白名单与 `Content-Security-Policy: sandbox` 隔离。

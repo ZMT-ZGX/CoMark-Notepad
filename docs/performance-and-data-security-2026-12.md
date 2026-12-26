@@ -1,5 +1,7 @@
 # 性能与数据安全专项（2026-12）
 
+> **v2.0.0 归档说明**：本文记录 v1.x（Node.js）时期的设计与调研过程；自 v2.0.0 起后端已由 Rust 全面重写并完整保留既定行为契约，最新架构与运维方式请参阅 [README.md](../README.md)、[AGENTS.md](../AGENTS.md) 与 [DEPLOYMENT.md](DEPLOYMENT.md)。
+
 > **前置阅读**：[competitive-analysis.md](competitive-analysis.md)（选型对比与 §8 源码级对标）· [revision-history-and-trash.md](revision-history-and-trash.md)（与本轮一同进入 v1.4.0 的修订历史 / 回收站实现）
 >
 > **本文是什么**：第四轮对标 —— 这次只盯两件事：**性能**与**数据安全**。前三轮把「功能缺什么」补齐了，这一轮回答「哪里真的慢、哪里真的会丢数据或被绕过」，每条结论都落到**实测数字**或**源码行号**。

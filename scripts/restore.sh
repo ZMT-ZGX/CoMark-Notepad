@@ -128,7 +128,7 @@ helper="$(docker run --detach --rm --network none --read-only --user 0:0 \
 docker exec "$helper" mkdir -m 700 "$staging" || fail "could not reserve $staging (check for an unfinished restore)"
 locked=true
 
-docker exec -i -w /app "$helper" sh -se -- "$staging" "$STAMP" <<'SH'
+docker exec -i -w /app "$helper" bash -se -- "$staging" "$STAMP" <<'SH'
 set -o pipefail
 umask 077
 stage=$1
@@ -166,27 +166,7 @@ else
   touch "$stage/replace-files"
 fi
 
-node - "$incoming" <<'JS'
-const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const Database = require('better-sqlite3');
-const incoming = process.argv[2];
-const db = new Database(path.join(incoming, 'store.db.tmp'), { fileMustExist: true });
-try {
-  assert.equal(db.pragma('integrity_check', { simple: true }), 'ok', 'SQLite integrity check');
-  db.prepare('SELECT id, text, text_version FROM pads LIMIT 0').all();
-  db.prepare('SELECT code FROM users LIMIT 0').all();
-  for (const { filename, size } of db.prepare('SELECT filename, size FROM files').iterate()) {
-    assert.match(filename, /^[a-zA-Z0-9_.-]+$/, 'invalid stored upload name');
-    assert.ok(filename !== '.' && filename !== '..', 'invalid stored upload name');
-    const file = fs.lstatSync(path.join(incoming, 'files', filename), { throwIfNoEntry: false });
-    assert.ok(file?.isFile() && file.size === size, `missing or incomplete upload ${filename}`);
-  }
-} finally {
-  db.close();
-}
-JS
+/app/comark-notepad verify-restore "$incoming"
 rm -f "$incoming/store.db.tmp-wal" "$incoming/store.db.tmp-shm"
 chmod 600 "$incoming/store.db.tmp"
 chown "$owner" "$incoming/store.db.tmp"
@@ -204,7 +184,7 @@ docker start "$target" >/dev/null
 printf '[%s] verifying instance readiness...\n' "$STAMP"
 ready_ok=false
 for _ in $(seq 1 30); do
-  if docker exec "$target" wget -qO /dev/null 'http://127.0.0.1:8000/api/health/ready' 2>/dev/null; then
+  if docker exec "$target" curl -sf 'http://127.0.0.1:8000/api/health/ready' >/dev/null 2>&1; then
     ready_ok=true
     break
   fi

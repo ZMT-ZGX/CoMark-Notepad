@@ -1,5 +1,7 @@
 # 竞品分析与改进路线图
 
+> **v2.0.0 归档说明**：本文记录 v1.x（Node.js）时期的设计与调研过程；自 v2.0.0 起后端已由 Rust 全面重写并完整保留既定行为契约，最新架构与运维方式请参阅 [README.md](../README.md)、[AGENTS.md](../AGENTS.md) 与 [DEPLOYMENT.md](DEPLOYMENT.md)。
+
 > 分析对象：**CoMark-Notepad v1.2.0**（局域网实时协作 Markdown 记事本 + 文件共享 + 文件转 Markdown）
 > 数据快照：**2026-09-02**（GitHub REST API 实测）
 > 本报告只做分析与建议，**不修改任何源代码**；所有差距点均附本项目 `file:line` 代码证据，便于直接落地。

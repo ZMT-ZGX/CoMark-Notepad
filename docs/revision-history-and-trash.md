@@ -1,5 +1,7 @@
 # 修订历史 + Pad 回收站 — 工程实施文档
 
+> **v2.0.0 归档说明**：本文记录 v1.x（Node.js）时期的设计与调研过程；自 v2.0.0 起后端已由 Rust 全面重写并完整保留既定行为契约，最新架构与运维方式请参阅 [README.md](../README.md)、[AGENTS.md](../AGENTS.md) 与 [DEPLOYMENT.md](DEPLOYMENT.md)。
+
 > **状态**:设计完成,待实施(v2 整合版)
 > **优先级**:P0(公网多用户下唯一"出事不可逆"的缺口)
 > **依据**:`docs/competitive-analysis.md`（P2-1 与 §8 Etherpad/HedgeDoc 对照）、2026-11-20 GitHub 实地调研(DumbPad/flatnotes/Papyra)

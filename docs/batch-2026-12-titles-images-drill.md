@@ -1,5 +1,7 @@
 # 第二批：Pad 标题 · 图片走附件 · 备份恢复演练与 E2E（2026-12）
 
+> **v2.0.0 归档说明**：本文记录 v1.x（Node.js）时期的设计与调研过程；自 v2.0.0 起后端已由 Rust 全面重写并完整保留既定行为契约，最新架构与运维方式请参阅 [README.md](../README.md)、[AGENTS.md](../AGENTS.md) 与 [DEPLOYMENT.md](DEPLOYMENT.md)。
+
 > **前置阅读**：[performance-and-data-security-2026-12.md](performance-and-data-security-2026-12.md)（上一轮：性能与数据安全专项）· [revision-history-and-trash.md](revision-history-and-trash.md)（修订历史 / 回收站）· [competitive-analysis.md](competitive-analysis.md) §6（第一轮路线图）
 >
 > **本文是什么**：v1.4.0 之后的三项改进的设计与验收。每项都先核对过代码现状再立项，不是照搬旧路线图。

@@ -1,33 +1,17 @@
-node_modules/
-dist/
+/target/
 data/
+backups/
 *.db
-db.bak.pre-phase5/
+*.db-wal
+*.db-shm
 .DS_Store
 *.log
 .logs/
-.qoder/
-.codebuddy/
 .env
 .env.*
 !.env.example
 *.png
 !docs/screenshots/*.png
-converter/.venv/
-CLAUDE.md
 *.bak
-.claude/
 test-results/
 playwright-report/
-tests/e2e/.auth/
-tests/e2e/.e2e-data-dir
-.agents/
-.joycode/
-.obsidian/
-skills-lock.json
-*.base
-.ai-memory/
-bench/last-run.json
-# scripts/backup.sh writes here by default: database snapshots and the uploads
-# archive are user data, never repo content.
-backups/

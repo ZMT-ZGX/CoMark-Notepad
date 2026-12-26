@@ -1,7 +1,7 @@
 # 自托管部署与运维手册
 
 面向「部署到自己的服务器」的完整流程：**Docker Compose + Caddy 自动 HTTPS**。
-日常开发请继续用 `npm run dev`；本文只覆盖生产部署。
+日常开发请继续用 `cargo run`；本文只覆盖生产部署。
 
 ---
 
@@ -40,6 +40,15 @@ docker compose logs -f
 `PUBLIC_ORIGIN` 必须以 `https://` 开头。生产环境的会话 Cookie 带 `Secure` 标志，
 若这里写成 `http://`，浏览器会丢弃 Cookie，表现为**登录无反应**。该情况启动时会有告警。
 
+### 从 v1.x（Node.js）平滑升级至 v2.0.0（Rust）
+
+- **数据原位兼容**：v2.0.0 完整保留原有 SQLite Schema（含 FTS5 与 `store.json` 迁移）、`scrypt` 密码哈希、HMAC-SHA256 会话令牌与上传文件目录布局，现有 `/app/data/store.db` 与 `/app/data/files/` 无需手工迁移即可直接启动（升级前仍建议先执行一次 `./scripts/backup.sh`）。
+- **配置与镜像变化**：
+  - 无需再配置 `NODE_OPTIONS`，`docker-compose.yml` 默认 `mem_limit` 已调整为 `1024m`。
+  - 健康检查与脚本统一使用 `curl`（替代旧版 `wget`）。
+  - 备份与恢复校验改由内置子命令 `/app/comark-notepad backup` 与 `/app/comark-notepad verify-restore` 完成，不再依赖 Node.js 与 `better-sqlite3`。
+  - 日志级别继续由 `LOG_LEVEL` 控制；如需更细粒度过滤，可设置 `RUST_LOG`。
+
 ---
 
 ## 3. 验证部署
@@ -49,7 +58,7 @@ docker compose logs -f
 docker inspect --format '{{.State.Health.Status}}' comark-notepad
 
 # 就绪探针：确认数据库可访问、且通过了启动时的完整性检查
-docker compose exec comark-notepad wget -qO- http://localhost:8000/api/health/ready
+docker compose exec comark-notepad curl -sf http://127.0.0.1:8000/api/health/ready
 
 # 从公网验证（应返回 200）
 curl -i https://notepad.example.com/api/health
@@ -112,7 +121,7 @@ docker compose up -d --no-deps comark-notepad
 脚本通过 SQLite 的 backup API 取快照，**而不是 `cp store.db`**——服务运行时数据库旁有
 `store.db-wal`，直接拷贝主文件可能拿到半个 checkpoint 的损坏数据。
 
-**快照是经过校验的**（`scripts/sqlite-backup.js`）。一个存在但从未被校验的备份，与一个已损坏的
+**快照是经过校验的**（内置子命令 `/app/comark-notepad backup`）。一个存在但从未被校验的备份，与一个已损坏的
 备份，要到恢复那一刻才分得出来——那是最糟糕的发现时机。所以快照生成后会重新打开**快照文件**跑
 完整的 `PRAGMA integrity_check`，并把快照里的每一行 `files` 与即将被打包的附件目录逐一比对。
 任一环节不通过，脚本以非零码退出，整次备份失败，cron 日志里一眼可见：
@@ -126,7 +135,9 @@ docker compose up -d --no-deps comark-notepad
 > 快照生成之后、检查附件之前被用户**正常删除**的文件不算丢失（线上库已不再引用它），脚本只提示
 > 一行、不失败——否则偶尔一次并发删除就会让当天的备份无故报错。
 
-> **提示**：v1.4.0 起 `backup.sh` 改用数据卷 `/app/data/backups/` 暂存校验脚本，解决了早期版本拷贝到 `/tmp/` 后找不到 `better-sqlite3` 的问题；失败时通过 `EXIT` trap 清理暂存文件，只有校验通过的快照才会被拷出到宿主机 `backups/`。该全链路已纳入 GitHub Actions CI 的 `backup-restore` 真实容器演练（见下文）。
+> **提示**：Rust 重写版将快照与校验内置为单一二进制子命令 `/app/comark-notepad backup` 与
+> `/app/comark-notepad verify-restore`，不再依赖外部 Node.js / `better-sqlite3`；失败时通过 `EXIT` trap
+> 清理 `/app/data/backups/` 下的暂存文件，只有校验通过的快照才会被拷出到宿主机 `backups/`。
 
 ### 恢复
 
@@ -137,7 +148,7 @@ docker compose up -d --no-deps comark-notepad
 # BACKUP_DIR=/mnt/nas/notepad ./scripts/restore.sh 20260906-030000
 ```
 
-> **为什么使用临时容器**：目标容器停机后无法调用 `docker exec`；若跳过清理 `-wal`/`-shm` 或由宿主机拷入 root 属主文件，重启后会发生 WAL 回放损坏或非 root 应用无权写入。v1.5.0 起 `restore.sh` 通过只读网络隔离的临时容器挂载同一 `/app/data` 卷，完成完整性校验、归档安全检查（拒绝软/硬链接与越界路径）、属主修正、原子替换与 WAL 清理，并在失败时自动回滚至原数据。
+> **为什么使用临时容器**：目标容器停机后无法调用 `docker exec`；若跳过清理 `-wal`/`-shm` 或由宿主机拷入 root 属主文件，重启后会发生 WAL 回放损坏或非 root 应用无权写入。`restore.sh` 通过只读网络隔离的临时容器挂载同一 `/app/data` 卷，调用 `/app/comark-notepad verify-restore` 完成数据库完整性、schema 与附件清单校验，并做归档安全检查（拒绝软/硬链接与越界路径）、属主修正、原子替换与 WAL 清理，并在失败时自动回滚至原数据。
 
 手工等价操作：
 
@@ -160,23 +171,18 @@ docker compose start comark-notepad
 
 > 替换 `store.db` 后**必须删除 `-wal` / `-shm` 文件**，否则 SQLite 会用旧的 WAL 覆盖新数据。
 
-### 恢复演练记录（2026-09-06，v1.2.4）
+### 恢复演练说明
 
-备份 → 清空 → 恢复 → 验证的完整闭环已实际执行一次（宿主机直跑同一机制：
-`scripts/sqlite-backup.js` 活体快照 + files 归档），验证项全部通过：
+备份 → 清空 → 恢复 → 验证闭环覆盖以下核心校验项：
 
-1. **事务一致性** — 服务器运行中取快照；快照之后的写入（`POST-SNAPSHOT-WRITE`）没有出现在
-   恢复结果中，恢复到的正文停在快照时刻（v1）——backup API 快照是事务一致点。
-2. **文件完整** — 上传附件恢复后字节数与库内 `files.size` 记录精确一致。
-3. **FTS 可用** — 启动时 `reconcileSearchIndex()` 从恢复库自动重建索引，搜索立即可用。
-4. **健康探针** — 恢复实例 `/api/health/ready` 返回 200（pads/files 计数正确）。
+1. **事务一致性** — 服务器运行中通过 SQLite online backup API 取快照；快照之后的写入不会出现在
+   恢复结果中——快照是事务一致点。
+2. **文件完整** — 上传附件恢复后字节数与库内 `files.size` 记录精确一致（由 `verify-restore` 强制校核）。
+3. **FTS 可用** — 启动时自动从恢复库重建索引，搜索立即可用。
+4. **健康探针** — 恢复实例 `/api/health/ready` 返回 200（`pads`/`files` 计数正确）。
 
 > 演练教训（已写进脚本）：快照先落在数据卷的 `data/backups/` 里，必须**拷出到宿主机备份目录**
 > 之后才敢对卷做任何破坏性操作——`backup.sh` 已含这一步，`restore.sh` 则要求备份目录独立于数据卷。
-
-> **后记（2026-12，v1.4.0）**：那次演练是在宿主机直跑 `sqlite-backup.js` 的，没有经过 `backup.sh`
-> 在容器内的路径——而那条路径从 v1.2.0 起就一直以 `Cannot find module` 失败，直到 v1.4.0 才被发现并
-> 修复（见上文「升级到 v1.4.0 之后」）。教训是：演练要走运维实际会敲的那条命令。
 
 ### 一键真实容器演练（CI 同款）
 
@@ -198,8 +204,8 @@ docker compose logs --tail=200 caddy       # 反代日志
 docker compose logs --since 1h comark-notepad
 ```
 
-- 生产环境输出 **JSON 结构化日志**（pino），便于接入 Loki / Vector / ELK。
-- 日志级别由 `.env` 的 `LOG_LEVEL` 控制（默认 `info`；排障时临时设 `debug`）。
+- 生产环境（`NODE_ENV=production`）输出 **JSON 结构化日志**（`tracing`），便于接入 Loki / Vector / ELK。
+- 日志级别由 `.env` 的 `LOG_LEVEL` 控制（默认 `info`；排障时临时设 `debug`），设置 `RUST_LOG` 时优先使用 `RUST_LOG` 过滤表达式。
 - **访问日志**记录 `method / path / status / 耗时 / IP`；`4xx` 记 warn、`5xx` 记 error。
   健康检查请求不记录，避免 30 秒一次的探测刷屏。
 - 敏感头（`cookie`、`authorization`、`x-pad-token`）在日志中自动脱敏为 `[REDACTED]`。
@@ -223,27 +229,25 @@ docker compose logs comark-notepad | grep -i 'warn'
 
 | 用途 | 上限 |
 |---|---|
-| 容器总内存 `mem_limit` | 1536 MB |
-| 主进程堆 `NODE_OPTIONS` | 384 MB |
-| 转换 worker | 2 并发 × 256 MB = 512 MB |
-| 运行态、SQLite、待转换文件缓冲 | 余量 |
+| 容器总内存 `mem_limit` | 1024 MB |
+| 主进程（Rust 服务） | 常驻低占用，无需 `NODE_OPTIONS` |
+| 转换子进程 `convert-worker` | 2 并发 × (`CONVERT_WORKER_HEAP_MB=256` MB + 128 MB `RLIMIT_AS` 余量) |
+| 运行态、SQLite | 余量 |
 
-**转换内存是峰值大户**，且转换中的文件会被短暂持有两份（主进程一份，
-结构化克隆给 worker 线程一份）。因此：
+**转换内存是峰值大户**。每个转换任务都在独立的 `comark-notepad convert-worker` 子进程中执行（Unix 下通过 `RLIMIT_AS` 限制虚拟地址空间，超时即 `kill_on_drop` 强杀回收），避免单次异常转换拖垮主服务或造成内存驻留。
 
 ```
-峰值 ≈ NODE_OPTIONS + CONVERT_MAX_CONCURRENT × CONVERT_WORKER_HEAP_MB + 文件大小 × 2
+峰值 ≈ 主服务常驻内存 + CONVERT_MAX_CONCURRENT × CONVERT_WORKER_HEAP_MB (+ 子进程余量)
 ```
 
 调节规则：**提高并发前，先按同样的倍数提高 `mem_limit`**。
-代码默认是 3 并发 × 512MB（1.5GB 峰值），对小机器过于激进，故 compose 里调低了。
+代码默认是 3 并发 × 512MB，对小机器过于激进，故 compose 里调低为 2 并发 × 256MB。
 
 小内存机器（总内存 1GB）建议：
 
 ```yaml
-mem_limit: 768m
+mem_limit: 512m
 environment:
-  NODE_OPTIONS: "--max-old-space-size=256"
   CONVERT_MAX_CONCURRENT: "1"
   CONVERT_WORKER_HEAP_MB: "192"
 ```
@@ -252,10 +256,10 @@ environment:
 
 ```bash
 docker stats comark-notepad
-docker compose logs comark-notepad | grep -i 'heap\|oom'
+docker compose logs comark-notepad | grep -i 'oom\|convert'
 ```
 
-> 若容器被 OOM killer 杀掉（ExitCode 137），优先下调上面三项，而不是一味加内存。
+> 若容器被 OOM killer 杀掉（ExitCode 137），优先下调 `CONVERT_MAX_CONCURRENT` 与 `CONVERT_WORKER_HEAP_MB`，而不是一味加内存。
 
 ---
 
@@ -307,8 +311,8 @@ docker compose logs comark-notepad | grep -i 'heap\|oom'
 | 现象 | 原因与处理 |
 |---|---|
 | `/api/health/ready` 返回 503，日志有 `SQLite integrity check FAILED` | 数据库损坏。实例进入**只读降级**：读照常、所有写请求返回 503（`DB_INTEGRITY`）、WS 补丁被拒（关闭码 1013），不再往坏库里写。**不要重启硬扛**——重启不会修复；按 §5 从最近一份**校验通过**的备份恢复 |
-| 备份日志出现 `Cannot find module 'better-sqlite3'`；或 `deploy.sh` 每次都打印 `backup failed, continuing` | v1.4.0 之前校验脚本被拷到容器 `/tmp/` 下，Node 从脚本所在目录找不到依赖，容器内备份从未成功。升级；升级后手动跑一次 `./scripts/backup.sh` 确认退出码 0 |
-| 反向代理后面全站最多只有 10 个并发连接，第 11 个被拒（WS 关闭码 1013） | v1.4.0 之前 WebSocket 握手不读取代理头，所有连接都算作代理自己。升级，并确认 `TRUST_PROXY_HOPS=1` |
+| 备份日志出现 `backup failed, continuing` 或备份退出码非 0 | 检查容器内 `/app/comark-notepad backup` 输出（退出码 1 表示快照生成或完整性失败，2 表示附件缺失） |
+| 反向代理后面全站最多只有 10 个并发连接，第 11 个被拒（WS 关闭码 1013） | WebSocket 握手未读取代理头时所有连接都算作代理自己。确认 `TRUST_PROXY_HOPS=1` |
 | 登录后无反应 / 反复回登录态 | `PUBLIC_ORIGIN` 是 `http://` 但站点是 https，或反之。Cookie 带 `Secure`，必须 https；启动日志会有告警 |
 | 所有人共用一个限流额度 | `TRUST_PROXY_HOPS` 为 0。设为 1（反代一跳）；HTTP 限流与每 IP 的 WebSocket 上限都依赖它 |
 | 容器反复重启 | 看 `docker compose logs`。存活探针不查库，所以重启通常是进程崩溃（如 OOM，ExitCode 137） |
@@ -324,7 +328,7 @@ docker compose logs comark-notepad | grep -i 'heap\|oom'
 若不用容器：
 
 ```bash
-npm ci && npm run build
+cargo build --release --locked
 ```
 
 `/etc/systemd/system/comark-notepad.service`：
@@ -339,7 +343,7 @@ Type=simple
 User=notepad
 WorkingDirectory=/srv/comark-notepad
 EnvironmentFile=/srv/comark-notepad/.env
-ExecStart=/usr/bin/node dist/server.js
+ExecStart=/srv/comark-notepad/target/release/comark-notepad
 Restart=always
 RestartSec=5
 
@@ -352,4 +356,4 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now comark-notepad
 ```
 
-此时仍需 Caddy/Nginx 做 TLS 与反代，并设 `TRUST_PROXY_HOPS=1`。
+此时仍需 Caddy/Nginx 做 TLS 与反代，并设 `TRUST_PROXY_HOPS=1`；若工作目录不在仓库根目录，请同时设置 `PUBLIC_DIR`。
